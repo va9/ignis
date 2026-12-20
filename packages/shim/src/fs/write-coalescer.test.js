@@ -74,7 +74,10 @@ describe("client write coalescer", () => {
       "new.md",
       "v2",
       "utf-8",
-      { expectedAbsent: true },
+      expect.objectContaining({
+        expectedAbsent: true,
+        operationId: expect.any(String),
+      }),
     );
   });
 
@@ -217,20 +220,18 @@ describe("client write coalescer", () => {
 
     await vi.advanceTimersByTimeAsync(1000);
 
-    expect(transport.writeFile).toHaveBeenNthCalledWith(
-      2,
-      "n.md",
-      "second",
-      "utf-8",
-      { expectedAbsent: false, expectedRevision: "r1" },
-    );
-    expect(transport.writeFile).toHaveBeenNthCalledWith(
-      3,
-      "n.md",
-      "second",
-      "utf-8",
-      { expectedRevision: "r1" },
-    );
+    const firstAttempt = transport.writeFile.mock.calls[1][3];
+    const retry = transport.writeFile.mock.calls[2][3];
+
+    expect(firstAttempt).toMatchObject({
+      expectedAbsent: false,
+      expectedRevision: "r1",
+      operationId: expect.any(String),
+    });
+    expect(retry).toEqual({
+      expectedRevision: "r1",
+      operationId: firstAttempt.operationId,
+    });
   });
 });
 

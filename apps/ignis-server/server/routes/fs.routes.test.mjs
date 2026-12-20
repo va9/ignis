@@ -18,6 +18,8 @@ const require = createRequire(import.meta.url);
 // setup test vault
 const VAULT_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), "fs-route-test-"));
 process.env.VAULT_ROOT = VAULT_ROOT;
+const DATA_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), "fs-route-data-"));
+process.env.DATA_ROOT = DATA_ROOT;
 const VAULT_ID = "v";
 const vaultDir = path.join(VAULT_ROOT, VAULT_ID);
 fs.mkdirSync(vaultDir, { recursive: true });
@@ -55,6 +57,7 @@ afterAll(() => {
 
   writeCoalescer._reset();
   fs.rmSync(VAULT_ROOT, { recursive: true, force: true });
+  fs.rmSync(DATA_ROOT, { recursive: true, force: true });
 });
 
 beforeEach(() => {
@@ -64,6 +67,11 @@ beforeEach(() => {
   for (const entry of fs.readdirSync(vaultDir)) {
     fs.rmSync(path.join(vaultDir, entry), { recursive: true, force: true });
   }
+
+  fs.rmSync(path.join(DATA_ROOT, "mutation-receipts"), {
+    recursive: true,
+    force: true,
+  });
 });
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -73,11 +81,19 @@ const onDisk = (p) => fs.readFileSync(path.join(vaultDir, p), "utf-8");
 const exists = (p) => fs.existsSync(path.join(vaultDir, p));
 const abs = (p) => path.join(vaultDir, p);
 
+let operationCounter = 0;
+const nextOperationId = () => `test-${++operationCounter}`;
 const postJson = (p, body) =>
   fetch(u(p), {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ vault: VAULT_ID, ...body }),
+    body: JSON.stringify({
+      vault: VAULT_ID,
+      ...body,
+      operationId: Object.hasOwn(body, "operationId")
+        ? body.operationId
+        : nextOperationId(),
+    }),
   });
 
 const getRevision = async (p) => {
@@ -152,7 +168,7 @@ const remove = async (route, p, extra = "", options = {}) => {
     options.expectedRevision ?? (await getRevision(p));
 
   return fetch(
-    u(`${route}?${q(p)}&expectedRevision=${encodeURIComponent(expectedRevision)}${extra}`),
+    u(`${route}?${q(p)}&expectedRevision=${encodeURIComponent(expectedRevision)}&operationId=${nextOperationId()}${extra}`),
     { method: "DELETE" },
   );
 };
@@ -312,6 +328,88 @@ describe("writeFile creation precondition", () => {
     expect(res.status).toBe(409);
     await expect(res.json()).resolves.toMatchObject({ code: "ESTALE" });
     expect(onDisk("wake-race.md")).toBe("content from another client");
+  });
+});
+
+describe("idempotent mutation replay", () => {
+  it("returns the original write response without applying the update twice", async () => {
+    const request = {
+      path: "note.md",
+      content: "one update",
+      expectedAbsent: true,
+      operationId: "lost-write-response",
+    };
+
+    const first = await postJson("writeFile", request);
+    const firstBody = await first.json();
+    const firstStat = fs.statSync(abs("note.md"));
+    const replay = await postJson("writeFile", request);
+
+    expect(first.ok).toBe(true);
+    expect(replay.ok).toBe(true);
+    await expect(replay.json()).resolves.toEqual(firstBody);
+    expect(onDisk("note.md")).toBe("one update");
+    expect(fs.statSync(abs("note.md")).mtimeMs).toBe(firstStat.mtimeMs);
+  });
+
+  it("does not append twice when the first response is lost", async () => {
+    await writeFile("log.md", "base");
+    const request = {
+      path: "log.md",
+      content: "+once",
+      expectedRevision: await getRevision("log.md"),
+      operationId: "lost-append-response",
+    };
+
+    const first = await postJson("appendFile", request);
+    const firstBody = await first.json();
+    const replay = await postJson("appendFile", request);
+
+    expect(first.ok).toBe(true);
+    expect(replay.ok).toBe(true);
+    await expect(replay.json()).resolves.toEqual(firstBody);
+    expect(onDisk("log.md")).toBe("base+once");
+  });
+
+  it("rejects an operation ID reused for different content", async () => {
+    const first = await postJson("writeFile", {
+      path: "note.md",
+      content: "first",
+      expectedAbsent: true,
+      operationId: "reused-operation",
+    });
+    const reused = await postJson("writeFile", {
+      path: "note.md",
+      content: "different",
+      expectedAbsent: true,
+      operationId: "reused-operation",
+    });
+
+    expect(first.ok).toBe(true);
+    expect(reused.status).toBe(409);
+    await expect(reused.json()).resolves.toMatchObject({
+      code: "EIDEMPOTENCYCONFLICT",
+    });
+    expect(onDisk("note.md")).toBe("first");
+  });
+
+  it("requires an operation ID before any mutation", async () => {
+    const response = await fetch(u("writeFile"), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        vault: VAULT_ID,
+        path: "note.md",
+        content: "must not land",
+        expectedAbsent: true,
+      }),
+    });
+
+    expect(response.status).toBe(428);
+    await expect(response.json()).resolves.toMatchObject({
+      code: "EIDEMPOTENCYREQUIRED",
+    });
+    expect(exists("note.md")).toBe(false);
   });
 });
 

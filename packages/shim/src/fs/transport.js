@@ -1,3 +1,5 @@
+import { createMutationId } from "./mutation-id.js";
+
 const API_BASE = "/api/fs";
 
 function normPath(p) {
@@ -162,6 +164,25 @@ async function requestJson(method, endpoint, params = {}) {
   return res.json();
 }
 
+function shouldRetryMutation(error) {
+  return error?.code === "ETIMEDOUT" || error instanceof TypeError;
+}
+
+async function requestMutation(method, endpoint, params, options = {}) {
+  const operationId = options.operationId || createMutationId();
+  const input = { ...params, operationId };
+
+  try {
+    return await requestJson(method, endpoint, input);
+  } catch (error) {
+    if (!shouldRetryMutation(error)) {
+      throw error;
+    }
+
+    return requestJson(method, endpoint, input);
+  }
+}
+
 function requestSync(
   method,
   endpoint,
@@ -275,63 +296,98 @@ export const transport = {
       params.expectedRevision = options.expectedRevision;
     }
 
-    return requestJson("POST", "/writeFile", params);
+    return requestMutation("POST", "/writeFile", params, options);
   },
 
   async appendFile(path, content, options) {
     const isText = typeof content === "string";
-    return requestJson("POST", "/appendFile", {
-      path: normPath(path),
-      content: isText ? content : uint8ToBase64(content),
-      base64: !isText,
-      expectedRevision: options?.expectedRevision,
-    });
+    return requestMutation(
+      "POST",
+      "/appendFile",
+      {
+        path: normPath(path),
+        content: isText ? content : uint8ToBase64(content),
+        base64: !isText,
+        expectedRevision: options?.expectedRevision,
+      },
+      options,
+    );
   },
 
-  async mkdir(path, recursive) {
-    return requestJson("POST", "/mkdir", { path: normPath(path), recursive });
+  async mkdir(path, recursive, options) {
+    return requestMutation(
+      "POST",
+      "/mkdir",
+      { path: normPath(path), recursive },
+      options,
+    );
   },
 
   async rename(oldPath, newPath, options = {}) {
-    return requestJson("POST", "/rename", {
-      oldPath: normPath(oldPath),
-      newPath: normPath(newPath),
-      sourceRevision: options.sourceRevision,
-      destRevision: options.destRevision,
-      destExpectedAbsent: options.destExpectedAbsent === true,
-    });
+    return requestMutation(
+      "POST",
+      "/rename",
+      {
+        oldPath: normPath(oldPath),
+        newPath: normPath(newPath),
+        sourceRevision: options.sourceRevision,
+        destRevision: options.destRevision,
+        destExpectedAbsent: options.destExpectedAbsent === true,
+      },
+      options,
+    );
   },
 
   async copyFile(src, dest, options = {}) {
-    return requestJson("POST", "/copyFile", {
-      src: normPath(src),
-      dest: normPath(dest),
-      sourceRevision: options.sourceRevision,
-      destRevision: options.destRevision,
-      destExpectedAbsent: options.destExpectedAbsent === true,
-    });
+    return requestMutation(
+      "POST",
+      "/copyFile",
+      {
+        src: normPath(src),
+        dest: normPath(dest),
+        sourceRevision: options.sourceRevision,
+        destRevision: options.destRevision,
+        destExpectedAbsent: options.destExpectedAbsent === true,
+      },
+      options,
+    );
   },
 
   async unlink(path, options = {}) {
-    return requestJson("DELETE", "/unlink", {
-      path: normPath(path),
-      expectedRevision: options.expectedRevision,
-    });
+    return requestMutation(
+      "DELETE",
+      "/unlink",
+      {
+        path: normPath(path),
+        expectedRevision: options.expectedRevision,
+      },
+      options,
+    );
   },
 
   async rmdir(path, options = {}) {
-    return requestJson("DELETE", "/rmdir", {
-      path: normPath(path),
-      expectedRevision: options.expectedRevision,
-    });
+    return requestMutation(
+      "DELETE",
+      "/rmdir",
+      {
+        path: normPath(path),
+        expectedRevision: options.expectedRevision,
+      },
+      options,
+    );
   },
 
   async rm(path, recursive, options = {}) {
-    return requestJson("DELETE", "/rm", {
-      path: normPath(path),
-      recursive: recursive ? "true" : "false",
-      expectedRevision: options.expectedRevision,
-    });
+    return requestMutation(
+      "DELETE",
+      "/rm",
+      {
+        path: normPath(path),
+        recursive: recursive ? "true" : "false",
+        expectedRevision: options.expectedRevision,
+      },
+      options,
+    );
   },
 
   async access(path) {
@@ -339,12 +395,17 @@ export const transport = {
   },
 
   async utimes(path, atime, mtime, options = {}) {
-    return requestJson("POST", "/utimes", {
-      path: normPath(path),
-      atime,
-      mtime,
-      expectedRevision: options.expectedRevision,
-    });
+    return requestMutation(
+      "POST",
+      "/utimes",
+      {
+        path: normPath(path),
+        atime,
+        mtime,
+        expectedRevision: options.expectedRevision,
+      },
+      options,
+    );
   },
 
   readFileSync(path, encoding) {

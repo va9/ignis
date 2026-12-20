@@ -36,7 +36,10 @@ describe("writeFile creation precondition", () => {
       "new.md",
       "new",
       "utf8",
-      { expectedAbsent: true },
+      expect.objectContaining({
+        expectedAbsent: true,
+        operationId: expect.any(String),
+      }),
     );
   });
 
@@ -55,7 +58,11 @@ describe("writeFile creation precondition", () => {
       "existing.md",
       "new",
       "utf8",
-      { expectedAbsent: false, expectedRevision: "r1" },
+      expect.objectContaining({
+        expectedAbsent: false,
+        expectedRevision: "r1",
+        operationId: expect.any(String),
+      }),
     );
   });
 
@@ -69,7 +76,10 @@ describe("writeFile creation precondition", () => {
       "new.md",
       "new",
       "utf8",
-      { expectedAbsent: true },
+      expect.objectContaining({
+        expectedAbsent: true,
+        operationId: expect.any(String),
+      }),
     );
   });
 });

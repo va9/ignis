@@ -197,12 +197,19 @@ function attempt(path, gen, schedule = serialize) {
       typeof current.expectedRevision === "function"
         ? current.expectedRevision()
         : current.expectedRevision;
-    const precondition = current.expectedAbsent
-      ? { expectedAbsent: true }
-      : expectedRevision
-        ? { expectedRevision }
-        : undefined;
-    const write = precondition
+    const precondition = {};
+
+    if (current.expectedAbsent) {
+      precondition.expectedAbsent = true;
+    } else if (expectedRevision) {
+      precondition.expectedRevision = expectedRevision;
+    }
+
+    if (current.operationId) {
+      precondition.operationId = current.operationId;
+    }
+
+    const write = Object.keys(precondition).length > 0
       ? transport.writeFile(
           path,
           current.data,
@@ -341,6 +348,7 @@ export function trackWrite(path, opts) {
       current.error = error;
       current.expectedAbsent = !!opts?.expectedAbsent;
       current.expectedRevision = opts?.expectedRevision;
+      current.operationId = opts?.operationId;
       current.status = "retrying";
       current.overThreshold = true;
       current.attempts = 1;

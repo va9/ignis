@@ -24,6 +24,7 @@ const {
   supersedePendingSubtree,
 } = writeCoalescer;
 const bootstrapCache = require("../cache");
+const { runIdempotentMutation } = require("../idempotency");
 
 const router = createRouter();
 const mutationTails = new Map();
@@ -44,12 +45,23 @@ function serializeMutation(vaultId, operation) {
 }
 
 function revisionStatus(error) {
-  if (error.code === "ESTALE" || error.code === "EEXIST") {
+  if (
+    error.code === "ESTALE" ||
+    error.code === "EEXIST" ||
+    error.code === "EIDEMPOTENCYCONFLICT"
+  ) {
     return 409;
   }
 
-  if (error.code === "EREVISIONREQUIRED") {
+  if (
+    error.code === "EREVISIONREQUIRED" ||
+    error.code === "EIDEMPOTENCYREQUIRED"
+  ) {
     return 428;
+  }
+
+  if (error.code === "EINVAL") {
+    return 400;
   }
 
   if (error.code === "ENOENT") {
@@ -57,6 +69,23 @@ function revisionStatus(error) {
   }
 
   return 500;
+}
+
+function operationId(req) {
+  return req.body?.operationId || req.query?.operationId;
+}
+
+function runMutation(req, operation, input, mutate) {
+  return serializeMutation(req._vaultId, () =>
+    runIdempotentMutation({
+      dataRoot: config.dataRoot,
+      vaultId: req._vaultId,
+      operationId: operationId(req),
+      operation,
+      input,
+      mutate,
+    }),
+  );
 }
 
 function sendMutationError(res, error) {
@@ -337,8 +366,20 @@ router.post("/writeFile", async (req, res) => {
     }
 
     const expectedAbsent = req.body.expectedAbsent === true;
-    const result = await serializeMutation(req._vaultId, () =>
-      supersedePending(resolved, async () => {
+    const rel = toRelative(req._vaultRoot, resolved);
+    const outcome = await runMutation(
+      req,
+      "writeFile",
+      {
+        path: rel,
+        content: req.body.content,
+        encoding,
+        base64: req.body.base64 === true,
+        expectedAbsent,
+        expectedRevision: req.body.expectedRevision || null,
+      },
+      async () => {
+        const result = await supersedePending(resolved, async () => {
         if (expectedAbsent) {
           await assertAbsent(resolved);
         } else {
@@ -349,20 +390,24 @@ router.post("/writeFile", async (req, res) => {
 
         const { stat, revision } = await statWithRevision(resolved);
         return statPayload(stat, revision);
-      }),
-    );
-    const rel = toRelative(req._vaultRoot, resolved);
+        });
 
-    res.json({ ok: true, ...result, buffered });
-
-    applyToTree(
-      req,
-      {
-        type: expectedAbsent ? "created" : "modified",
-        path: rel,
-        stat: result,
+        return {
+          response: { ok: true, ...result, buffered },
+          event: {
+            type: expectedAbsent ? "created" : "modified",
+            path: rel,
+            stat: result,
+          },
+        };
       },
     );
+
+    res.json(outcome.response);
+
+    if (!outcome.replayed) {
+      applyToTree(req, outcome.event);
+    }
   } catch (e) {
     sendMutationError(res, e);
   }
@@ -387,20 +432,40 @@ router.post("/appendFile", async (req, res) => {
       ? Buffer.from(req.body.content, "base64")
       : req.body.content;
 
-    const result = await serializeMutation(req._vaultId, async () => {
-      await assertRevision(resolved, req.body.expectedRevision);
-      await flushPending(resolved);
-      await atomicAppendFile(resolved, data, req.body.base64 ? "binary" : "utf-8");
-
-      const { stat, revision } = await statWithRevision(resolved);
-      return statPayload(stat, revision);
-    });
-
     const rel = toRelative(req._vaultRoot, resolved);
+    const outcome = await runMutation(
+      req,
+      "appendFile",
+      {
+        path: rel,
+        content: req.body.content,
+        base64: req.body.base64 === true,
+        expectedRevision: req.body.expectedRevision || null,
+      },
+      async () => {
+        await assertRevision(resolved, req.body.expectedRevision);
+        await flushPending(resolved);
+        await atomicAppendFile(
+          resolved,
+          data,
+          req.body.base64 ? "binary" : "utf-8",
+        );
 
-    res.json({ ok: true, ...result });
+        const { stat, revision } = await statWithRevision(resolved);
+        const result = statPayload(stat, revision);
 
-    applyToTree(req, { type: "modified", path: rel, stat: result });
+        return {
+          response: { ok: true, ...result },
+          event: { type: "modified", path: rel, stat: result },
+        };
+      },
+    );
+
+    res.json(outcome.response);
+
+    if (!outcome.replayed) {
+      applyToTree(req, outcome.event);
+    }
   } catch (e) {
     sendMutationError(res, e);
   }
@@ -415,23 +480,34 @@ router.post("/mkdir", async (req, res) => {
   }
 
   try {
-    const result = await serializeMutation(req._vaultId, () =>
-      supersedePending(resolved, async () => {
+    const rel = toRelative(req._vaultRoot, resolved);
+    const outcome = await runMutation(
+      req,
+      "mkdir",
+      { path: rel, recursive: req.body.recursive === true },
+      async () => {
+        const result = await supersedePending(resolved, async () => {
         await fs.promises.mkdir(resolved, { recursive: !!req.body.recursive });
         const { stat, revision } = await statWithRevision(resolved);
         return { mtime: stat.mtimeMs, revision };
-      }),
+        });
+
+        return {
+          response: { ok: true, revision: result.revision },
+          event: {
+            type: "folder-created",
+            path: rel,
+            stat: { mtime: result.mtime, revision: result.revision },
+          },
+        };
+      },
     );
 
-    const rel = toRelative(req._vaultRoot, resolved);
+    res.json(outcome.response);
 
-    res.json({ ok: true, revision: result.revision });
-
-    applyToTree(req, {
-      type: "folder-created",
-      path: rel,
-      stat: { mtime: result.mtime, revision: result.revision },
-    });
+    if (!outcome.replayed) {
+      applyToTree(req, outcome.event);
+    }
   } catch (e) {
     res.status(500).json(sanitizeError(e));
   }
@@ -468,34 +544,51 @@ router.post("/rename", async (req, res) => {
   }
 
   try {
-    const result = await serializeMutation(req._vaultId, async () => {
-      await assertRevision(oldResolved, req.body.sourceRevision);
-      await flushPendingSubtree(oldResolved);
-
-      return supersedePending(newResolved, async () => {
-        if (oldResolved !== newResolved) {
-          await assertDestination(newResolved, req.body);
-        }
-
-        await fs.promises.rename(oldResolved, newResolved);
-        const { stat, revision } = await statWithRevision(newResolved);
-
-        return { revision, stat };
-      });
-    });
-
-    res.json({ ok: true, revision: result.revision });
-
-    applyToTree(
+    const oldRel = toRelative(vaultRoot, oldResolved);
+    const newRel = toRelative(vaultRoot, newResolved);
+    const outcome = await runMutation(
       req,
-      renameEvent(
-        toRelative(vaultRoot, oldResolved),
-        toRelative(vaultRoot, newResolved),
-        newResolved,
-        result.stat,
-        result.revision,
-      ),
+      "rename",
+      {
+        oldPath: oldRel,
+        newPath: newRel,
+        sourceRevision: req.body.sourceRevision || null,
+        destRevision: req.body.destRevision || null,
+        destExpectedAbsent: req.body.destExpectedAbsent === true,
+      },
+      async () => {
+        await assertRevision(oldResolved, req.body.sourceRevision);
+        await flushPendingSubtree(oldResolved);
+
+        const result = await supersedePending(newResolved, async () => {
+          if (oldResolved !== newResolved) {
+            await assertDestination(newResolved, req.body);
+          }
+
+          await fs.promises.rename(oldResolved, newResolved);
+          const { stat, revision } = await statWithRevision(newResolved);
+
+          return { revision, stat };
+        });
+
+        return {
+          response: { ok: true, revision: result.revision },
+          event: await renameEvent(
+            oldRel,
+            newRel,
+            newResolved,
+            result.stat,
+            result.revision,
+          ),
+        };
+      },
     );
+
+    res.json(outcome.response);
+
+    if (!outcome.replayed) {
+      applyToTree(req, outcome.event);
+    }
   } catch (e) {
     sendMutationError(res, e);
   }
@@ -529,26 +622,42 @@ router.post("/copyFile", async (req, res) => {
   }
 
   try {
-    const result = await serializeMutation(req._vaultId, async () => {
-      await assertRevision(srcResolved, req.body.sourceRevision);
-      await flushPending(srcResolved);
+    const srcRel = toRelative(vaultRoot, srcResolved);
+    const destRel = toRelative(vaultRoot, destResolved);
+    const outcome = await runMutation(
+      req,
+      "copyFile",
+      {
+        src: srcRel,
+        dest: destRel,
+        sourceRevision: req.body.sourceRevision || null,
+        destRevision: req.body.destRevision || null,
+        destExpectedAbsent: req.body.destExpectedAbsent === true,
+      },
+      async () => {
+        await assertRevision(srcResolved, req.body.sourceRevision);
+        await flushPending(srcResolved);
 
-      return supersedePending(destResolved, async () => {
-        await assertDestination(destResolved, req.body);
-        await atomicCopyFile(srcResolved, destResolved);
+        const result = await supersedePending(destResolved, async () => {
+          await assertDestination(destResolved, req.body);
+          await atomicCopyFile(srcResolved, destResolved);
 
-        const { stat, revision } = await statWithRevision(destResolved);
-        return statPayload(stat, revision);
-      });
-    });
+          const { stat, revision } = await statWithRevision(destResolved);
+          return statPayload(stat, revision);
+        });
 
-    res.json({ ok: true, ...result });
+        return {
+          response: { ok: true, ...result },
+          event: { type: "modified", path: destRel, stat: result },
+        };
+      },
+    );
 
-    applyToTree(req, {
-      type: "modified",
-      path: toRelative(vaultRoot, destResolved),
-      stat: result,
-    });
+    res.json(outcome.response);
+
+    if (!outcome.replayed) {
+      applyToTree(req, outcome.event);
+    }
   } catch (e) {
     sendMutationError(res, e);
   }
@@ -565,16 +674,28 @@ router.delete("/unlink", async (req, res) => {
   const rel = toRelative(req._vaultRoot, resolved);
 
   try {
-    await serializeMutation(req._vaultId, () =>
-      supersedePending(resolved, async () => {
-        await assertRevision(resolved, req.query.expectedRevision);
-        await fs.promises.unlink(resolved);
-      }),
+    const outcome = await runMutation(
+      req,
+      "unlink",
+      { path: rel, expectedRevision: req.query.expectedRevision || null },
+      async () => {
+        await supersedePending(resolved, async () => {
+          await assertRevision(resolved, req.query.expectedRevision);
+          await fs.promises.unlink(resolved);
+        });
+
+        return {
+          response: { ok: true },
+          event: { type: "deleted", path: rel },
+        };
+      },
     );
 
-    res.json({ ok: true });
+    res.json(outcome.response);
 
-    applyToTree(req, { type: "deleted", path: rel });
+    if (!outcome.replayed) {
+      applyToTree(req, outcome.event);
+    }
   } catch (e) {
     sendMutationError(res, e);
   }
@@ -589,18 +710,29 @@ router.delete("/rmdir", async (req, res) => {
   }
 
   try {
-    await serializeMutation(req._vaultId, () =>
-      supersedePendingSubtree(resolved, async () => {
-        await assertRevision(resolved, req.query.expectedRevision);
-        await fs.promises.rmdir(resolved);
-      }),
+    const rel = toRelative(req._vaultRoot, resolved);
+    const outcome = await runMutation(
+      req,
+      "rmdir",
+      { path: rel, expectedRevision: req.query.expectedRevision || null },
+      async () => {
+        await supersedePendingSubtree(resolved, async () => {
+          await assertRevision(resolved, req.query.expectedRevision);
+          await fs.promises.rmdir(resolved);
+        });
+
+        return {
+          response: { ok: true },
+          event: { type: "deleted", path: rel },
+        };
+      },
     );
 
-    const rel = toRelative(req._vaultRoot, resolved);
+    res.json(outcome.response);
 
-    res.json({ ok: true });
-
-    applyToTree(req, { type: "deleted", path: rel });
+    if (!outcome.replayed) {
+      applyToTree(req, outcome.event);
+    }
   } catch (e) {
     sendMutationError(res, e);
   }
@@ -616,22 +748,39 @@ router.delete("/rm", async (req, res) => {
 
   try {
     const recursive = req.query.recursive === "true";
-    const remove = async () => {
-      await assertRevision(resolved, req.query.expectedRevision);
-      await fs.promises.rm(resolved, { recursive });
-    };
+    const rel = toRelative(req._vaultRoot, resolved);
+    const outcome = await runMutation(
+      req,
+      "rm",
+      {
+        path: rel,
+        recursive,
+        expectedRevision: req.query.expectedRevision || null,
+      },
+      async () => {
+        const remove = async () => {
+          await assertRevision(resolved, req.query.expectedRevision);
+          await fs.promises.rm(resolved, { recursive });
+        };
 
-    await serializeMutation(req._vaultId, () =>
-      recursive
-        ? supersedePendingSubtree(resolved, remove)
-        : supersedePending(resolved, remove),
+        if (recursive) {
+          await supersedePendingSubtree(resolved, remove);
+        } else {
+          await supersedePending(resolved, remove);
+        }
+
+        return {
+          response: { ok: true },
+          event: { type: "deleted", path: rel },
+        };
+      },
     );
 
-    const rel = toRelative(req._vaultRoot, resolved);
+    res.json(outcome.response);
 
-    res.json({ ok: true });
-
-    applyToTree(req, { type: "deleted", path: rel });
+    if (!outcome.replayed) {
+      applyToTree(req, outcome.event);
+    }
   } catch (e) {
     sendMutationError(res, e);
   }
@@ -662,50 +811,65 @@ router.post("/utimes", async (req, res) => {
   }
 
   try {
-    const stat = await serializeMutation(req._vaultId, async () => {
-      if (!req.body.expectedRevision) {
-        // Preserve the usual ENOENT response for a missing path. Existing
-        // paths still require an explicit revision before mutation.
-        await fs.promises.stat(resolved);
-      }
+    const rel = toRelative(req._vaultRoot, resolved);
+    const outcome = await runMutation(
+      req,
+      "utimes",
+      {
+        path: rel,
+        atime: req.body.atime,
+        mtime: req.body.mtime,
+        expectedRevision: req.body.expectedRevision || null,
+      },
+      async () => {
+        if (!req.body.expectedRevision) {
+          // Preserve the usual ENOENT response for a missing path. Existing
+          // paths still require an explicit revision before mutation.
+          await fs.promises.stat(resolved);
+        }
 
-      await assertRevision(resolved, req.body.expectedRevision);
-      await flushPending(resolved);
-      await fs.promises.utimes(
-        resolved,
-        req.body.atime / 1000,
-        req.body.mtime / 1000,
-      );
+        await assertRevision(resolved, req.body.expectedRevision);
+        await flushPending(resolved);
+        await fs.promises.utimes(
+          resolved,
+          req.body.atime / 1000,
+          req.body.mtime / 1000,
+        );
 
-      return fs.promises.stat(resolved);
-    });
+        const stat = await fs.promises.stat(resolved);
 
-    if (stat.isDirectory()) {
-      const revision = revisionOfStat(stat);
+        if (stat.isDirectory()) {
+          const revision = revisionOfStat(stat);
 
-      res.json({ type: "directory", revision });
-      applyToTree(req, {
-        type: "folder-created",
-        path: toRelative(req._vaultRoot, resolved),
-        stat: { mtime: stat.mtimeMs, revision },
-      });
-      return;
+          return {
+            response: { type: "directory", revision },
+            event: {
+              type: "folder-created",
+              path: rel,
+              stat: { mtime: stat.mtimeMs, revision },
+            },
+          };
+        }
+
+        const times = {
+          size: stat.size,
+          mtime: stat.mtimeMs,
+          ctime: creationTime(stat),
+          revision: revisionOfStat(stat),
+        };
+
+        return {
+          response: { type: "file", ...times },
+          event: { type: "modified", path: rel, stat: times },
+        };
+      },
+    );
+
+    res.json(outcome.response);
+
+    if (!outcome.replayed) {
+      applyToTree(req, outcome.event);
     }
-
-    const times = {
-      size: stat.size,
-      mtime: stat.mtimeMs,
-      ctime: creationTime(stat),
-      revision: revisionOfStat(stat),
-    };
-
-    res.json({ type: "file", ...times });
-
-    applyToTree(req, {
-      type: "modified",
-      path: toRelative(req._vaultRoot, resolved),
-      stat: times,
-    });
   } catch (e) {
     sendMutationError(res, e);
   }

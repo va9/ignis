@@ -8,6 +8,7 @@ import {
   trackWrite,
 } from "./write-durability.js";
 import { isPathInSubtree, normalize } from "../util/path.js";
+import { createMutationId } from "./mutation-id.js";
 
 const QUIET_MS = 100; // flush a path this long after its last write
 const MAX_WAIT_MS = 2000; // but never hold a buffered write longer than this
@@ -55,9 +56,11 @@ function performWrite(path, data, encoding, onResult, opts) {
   markSentOp(path, { replyHasStat: true });
   const expectedRevision =
     confirmedRevisions.get(path) ?? opts?.expectedRevision;
+  const operationId = opts?.operationId || createMutationId();
   const precondition = {
     expectedAbsent: opts?.expectedAbsent === true,
     expectedRevision,
+    operationId,
   };
   const track = trackWrite(path, { ...opts, ...precondition });
   const write = transport.writeFile(path, data, encoding, precondition);

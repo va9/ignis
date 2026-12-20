@@ -117,7 +117,7 @@ describe("transport request timeout", () => {
     expect(signal.aborted).toBe(false);
   });
 
-  it("adds 1 s per 64 KiB of request body to the limit", async () => {
+  it("retries a timed-out mutation once with the same operation ID", async () => {
     fetchMock.mockImplementation(hangUntilAborted);
 
     const errorOf = await settledError(
@@ -128,11 +128,17 @@ describe("transport request timeout", () => {
 
     expect(limit).toBeGreaterThan(30_000 + 10 * 1000);
 
-    await vi.advanceTimersByTimeAsync(limit - 1);
+    await vi.advanceTimersByTimeAsync(limit);
 
     expect(errorOf()).toBe(null);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
 
-    await vi.advanceTimersByTimeAsync(1);
+    const firstBody = JSON.parse(fetchMock.mock.calls[0][1].body);
+    const retryBody = JSON.parse(fetchMock.mock.calls[1][1].body);
+
+    expect(retryBody.operationId).toBe(firstBody.operationId);
+
+    await vi.advanceTimersByTimeAsync(limit);
 
     expect(errorOf()).toMatchObject({ code: "ETIMEDOUT" });
   });
@@ -380,6 +386,22 @@ describe("transport readFileSync", () => {
 });
 
 describe("transport appendFile", () => {
+  it("retries a network failure once with the same operation ID", async () => {
+    fetchMock
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockResolvedValueOnce(response({ body: { ok: true } }));
+
+    await expect(transport.appendFile("a.md", "more")).resolves.toEqual({
+      ok: true,
+    });
+
+    const first = JSON.parse(fetchMock.mock.calls[0][1].body);
+    const retry = JSON.parse(fetchMock.mock.calls[1][1].body);
+
+    expect(first.operationId).toEqual(expect.any(String));
+    expect(retry.operationId).toBe(first.operationId);
+  });
+
   it("sends text as is", async () => {
     await transport.appendFile("a.md", "more");
 
