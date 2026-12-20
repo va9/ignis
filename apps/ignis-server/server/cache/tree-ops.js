@@ -1,6 +1,10 @@
 const fs = require("fs");
 const fsp = fs.promises;
-const { fromVaultRel, creationTime } = require("@ignis/server-core");
+const {
+  fromVaultRel,
+  creationTime,
+  revision: { revisionOfStat },
+} = require("@ignis/server-core");
 
 function fileNode(s) {
   return {
@@ -8,6 +12,14 @@ function fileNode(s) {
     size: s.size,
     mtime: s.mtimeMs,
     ctime: creationTime(s), // Obsidian ctime is creation time, not POSIX inode ctime.
+    revision: revisionOfStat(s),
+  };
+}
+
+function directoryNode(s) {
+  return {
+    type: "directory",
+    revision: revisionOfStat(s),
   };
 }
 
@@ -37,7 +49,8 @@ function setNode(tree, relPath, node) {
     current.type === node.type &&
     current.size === node.size &&
     current.mtime === node.mtime &&
-    current.ctime === node.ctime
+    current.ctime === node.ctime &&
+    current.revision === node.revision
   ) {
     return false;
   }
@@ -60,7 +73,8 @@ async function addMissingParentDirs(vaultPath, entry, relPath) {
     const node = entry.response.tree[ancestor];
 
     if (!node || node.type !== "directory") {
-      entry.response.tree[ancestor] = { type: "directory" };
+      const stat = await fsp.stat(fromVaultRel(vaultPath, ancestor));
+      entry.response.tree[ancestor] = directoryNode(stat);
       changed = true;
     }
 
@@ -120,7 +134,7 @@ function removePath(entry, relPath) {
   return true;
 }
 
-async function movePath(vaultPath, entry, from, to) {
+async function movePath(vaultPath, entry, from, to, destinationNode, mtime) {
   if (to === from) {
     return false;
   }
@@ -155,12 +169,20 @@ async function movePath(vaultPath, entry, from, to) {
   }
 
   await addMissingParentDirs(vaultPath, entry, to);
+  if (destinationNode) {
+    tree[to] = destinationNode;
+
+    if (destinationNode.type === "directory") {
+      entry.dirMtimes[to] = mtime;
+    }
+  }
 
   return true;
 }
 
 module.exports = {
   fileNode,
+  directoryNode,
   statFileNode,
   statDirMtime,
   isRepresentable,

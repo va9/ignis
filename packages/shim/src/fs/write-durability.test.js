@@ -597,11 +597,11 @@ describe("permanent failure", () => {
 
   it("gives up a write whose first send failed permanently without retrying", async () => {
     const failed = [];
-    wd.onFailure((p) => failed.push(p));
+    wd.onFailure((p, error) => failed.push({ path: p, code: error.code }));
 
     wd.trackWrite("a.md").failure("d", "utf-8", null, permanentError());
 
-    expect(failed).toEqual(["a.md"]);
+    expect(failed).toEqual([{ path: "a.md", code: "EACCES" }]);
     expect(wd.listFailed()).toEqual(["a.md"]);
     expect(wd.getState()).toBe("clean");
 

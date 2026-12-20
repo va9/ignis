@@ -49,6 +49,7 @@ export function createUtimes(metadataCache, transport) {
     meta.size = reply.size;
     meta.mtime = reply.mtime;
     meta.ctime = reply.ctime;
+    meta.revision = reply.revision;
     metadataCache.set(resolved, meta);
   }
 
@@ -57,6 +58,7 @@ export function createUtimes(metadataCache, transport) {
     const mtimeMs = toMs(mtime, "mtime");
     const { resolved, redirected } = resolvePathInfo(path);
     const meta = metadataCache.get(resolved);
+    const expectedRevision = meta?.revision;
 
     if (!meta && !redirected) {
       const e = new Error(`ENOENT: no such file or directory, utime '${path}'`);
@@ -73,8 +75,11 @@ export function createUtimes(metadataCache, transport) {
     const send = () => {
       markSentOp(resolved, { replyHasStat: true });
 
-      return transport
-        .utimes(resolved, atimeMs, mtimeMs)
+      const request = expectedRevision
+        ? transport.utimes(resolved, atimeMs, mtimeMs, { expectedRevision })
+        : transport.utimes(resolved, atimeMs, mtimeMs);
+
+      return request
         .then((reply) => {
           confirmSentOp(resolved, reply);
           adoptReply(resolved, reply);

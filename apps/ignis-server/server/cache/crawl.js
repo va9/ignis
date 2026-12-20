@@ -26,7 +26,7 @@ const {
   notifyEntrySwapped,
   notifyStaleEntryServed,
 } = require("./state");
-const { fileNode } = require("./tree-ops");
+const { fileNode, directoryNode } = require("./tree-ops");
 const { getOrCompress, markCompressionStale } = require("./compress");
 const {
   enqueue,
@@ -56,7 +56,7 @@ async function walkTree(rootPath) {
       const full = path.join(dir, entry.name);
 
       if (entry.isDirectory()) {
-        tree[relPath] = { type: "directory" };
+        tree[relPath] = directoryNode(await fsp.stat(full));
         await walk(full, relPath);
       } else {
         try {
@@ -71,6 +71,7 @@ async function walkTree(rootPath) {
               size,
               mtime: Date.now(),
               ctime: s ? creationTime(s) : Date.now(),
+              revision: s ? fileNode(s).revision : null,
             };
           } else {
             tree[relPath] = fileNode(await fsp.stat(full));

@@ -11,9 +11,10 @@ const {
   toVaultRel,
   sanitizeError,
   creationTime,
+  revision: { revisionOfStat, statWithRevision, assertRevision, assertAbsent },
+  atomicFile: { atomicWriteFile, atomicAppendFile, atomicCopyFile },
 } = require("@ignis/server-core");
 const {
-  writeCoalesced,
   getPending,
   estimateSize,
   pendingBuffer,
@@ -25,6 +26,67 @@ const {
 const bootstrapCache = require("../cache");
 
 const router = createRouter();
+const mutationTails = new Map();
+
+function serializeMutation(vaultId, operation) {
+  const previous = mutationTails.get(vaultId) || Promise.resolve();
+  const result = previous.then(operation, operation);
+  const tail = result.catch(() => {});
+
+  mutationTails.set(vaultId, tail);
+  tail.then(() => {
+    if (mutationTails.get(vaultId) === tail) {
+      mutationTails.delete(vaultId);
+    }
+  });
+
+  return result;
+}
+
+function revisionStatus(error) {
+  if (error.code === "ESTALE" || error.code === "EEXIST") {
+    return 409;
+  }
+
+  if (error.code === "EREVISIONREQUIRED") {
+    return 428;
+  }
+
+  if (error.code === "ENOENT") {
+    return 404;
+  }
+
+  return 500;
+}
+
+function sendMutationError(res, error) {
+  const body = sanitizeError(error);
+
+  if (error.code === "ESTALE") {
+    body.expectedRevision = error.expectedRevision;
+    body.actualRevision = error.actualRevision;
+  }
+
+  res.status(revisionStatus(error)).json(body);
+}
+
+function statPayload(stat, revision = revisionOfStat(stat)) {
+  return {
+    size: Number(stat.size),
+    mtime: Number(stat.mtimeMs),
+    ctime: creationTime(stat),
+    revision,
+  };
+}
+
+async function assertDestination(absPath, body) {
+  if (body.destExpectedAbsent === true) {
+    await assertAbsent(absPath);
+    return;
+  }
+
+  await assertRevision(absPath, body.destRevision);
+}
 
 // Resolve the vault root for a request. Reads vault ID from query or body.
 function getVaultRoot(req, res) {
@@ -62,12 +124,27 @@ function isApplicable(event) {
 }
 
 // notify rename to or from untracked directory
-async function renameEvent(fromPath, toPath, toResolved) {
+async function renameEvent(
+  fromPath,
+  toPath,
+  toResolved,
+  movedStat,
+  revision,
+) {
   const fromUntracked = isUntracked(fromPath);
   const toUntracked = isUntracked(toPath);
 
   if (fromUntracked === toUntracked) {
-    return { type: "rename", path: fromPath, toPath };
+    const stat = movedStat
+      ? movedStat.isDirectory()
+        ? { type: "directory", mtime: movedStat.mtimeMs, revision }
+        : {
+            type: "file",
+            ...statPayload(movedStat, revision),
+          }
+      : null;
+
+    return { type: "rename", path: fromPath, toPath, stat };
   }
 
   if (toUntracked) {
@@ -109,20 +186,6 @@ async function applyToTree(req, events) {
       e.message,
     );
   }
-}
-
-async function bufferedWriteEvent(resolved, rel, result) {
-  const diskStat = await fs.promises.stat(resolved).catch(() => null);
-
-  return {
-    type: "modified",
-    path: rel,
-    stat: {
-      size: result.size,
-      mtime: result.mtime,
-      ctime: diskStat ? creationTime(diskStat) : result.mtime,
-    },
-  };
 }
 
 function guardPath(req, res, source = "query") {
@@ -177,6 +240,7 @@ router.get("/stat", async (req, res) => {
         size,
         mtime: Date.now(),
         ctime: diskStat ? creationTime(diskStat) : Date.now(),
+        revision: diskStat ? revisionOfStat(diskStat) : null,
       });
 
       return;
@@ -189,6 +253,7 @@ router.get("/stat", async (req, res) => {
       size: stat.size,
       mtime: stat.mtimeMs,
       ctime: creationTime(stat),
+      revision: revisionOfStat(stat),
     });
   } catch (e) {
     res.status(e.code === "ENOENT" ? 404 : 500).json(sanitizeError(e));
@@ -244,7 +309,7 @@ router.get("/readFile", async (req, res) => {
   }
 });
 
-// POST /api/fs/writeFile { path, content, encoding?, base64?, expectedAbsent?, vault? }
+// POST /api/fs/writeFile { path, content, encoding?, base64?, expectedAbsent?, expectedRevision?, vault? }
 router.post("/writeFile", async (req, res) => {
   const resolved = guardPath(req, res, "body");
 
@@ -264,10 +329,6 @@ router.post("/writeFile", async (req, res) => {
   }
 
   try {
-    // Ensure parent directory exists
-    const dir = path.dirname(resolved);
-    await fs.promises.mkdir(dir, { recursive: true });
-
     const encoding = req.body.encoding || "utf-8";
     let data = req.body.content;
 
@@ -276,34 +337,38 @@ router.post("/writeFile", async (req, res) => {
     }
 
     const expectedAbsent = req.body.expectedAbsent === true;
-    const result = expectedAbsent
-      ? await supersedePending(resolved, async () => {
-          await fs.promises.writeFile(resolved, data, {
-            encoding: encoding === "binary" ? undefined : encoding,
-            flag: "wx",
-          });
+    const result = await serializeMutation(req._vaultId, () =>
+      supersedePending(resolved, async () => {
+        if (expectedAbsent) {
+          await assertAbsent(resolved);
+        } else {
+          await assertRevision(resolved, req.body.expectedRevision);
+        }
 
-          const stat = await fs.promises.stat(resolved);
-          return { mtime: stat.mtimeMs, size: stat.size };
-        })
-      : await writeCoalesced(resolved, data, encoding);
+        await atomicWriteFile(resolved, data, encoding);
+
+        const { stat, revision } = await statWithRevision(resolved);
+        return statPayload(stat, revision);
+      }),
+    );
     const rel = toRelative(req._vaultRoot, resolved);
-    const buffered = !expectedAbsent && getPending(resolved) !== null;
 
-    res.json({ ok: true, mtime: result.mtime, size: result.size, buffered });
+    res.json({ ok: true, ...result, buffered });
 
     applyToTree(
       req,
-      buffered
-        ? bufferedWriteEvent(resolved, rel, result)
-        : { type: expectedAbsent ? "created" : "modified", path: rel },
+      {
+        type: expectedAbsent ? "created" : "modified",
+        path: rel,
+        stat: result,
+      },
     );
   } catch (e) {
-    res.status(e.code === "EEXIST" ? 409 : 500).json(sanitizeError(e));
+    sendMutationError(res, e);
   }
 });
 
-// POST /api/fs/appendFile { path, content, base64?, vault? }
+// POST /api/fs/appendFile { path, content, base64?, expectedRevision, vault? }
 router.post("/appendFile", async (req, res) => {
   const resolved = guardPath(req, res, "body");
 
@@ -322,16 +387,22 @@ router.post("/appendFile", async (req, res) => {
       ? Buffer.from(req.body.content, "base64")
       : req.body.content;
 
-    await flushPending(resolved);
-    await fs.promises.appendFile(resolved, data, "utf-8");
+    const result = await serializeMutation(req._vaultId, async () => {
+      await assertRevision(resolved, req.body.expectedRevision);
+      await flushPending(resolved);
+      await atomicAppendFile(resolved, data, req.body.base64 ? "binary" : "utf-8");
+
+      const { stat, revision } = await statWithRevision(resolved);
+      return statPayload(stat, revision);
+    });
 
     const rel = toRelative(req._vaultRoot, resolved);
 
-    res.json({ ok: true });
+    res.json({ ok: true, ...result });
 
-    applyToTree(req, { type: "modified", path: rel });
+    applyToTree(req, { type: "modified", path: rel, stat: result });
   } catch (e) {
-    res.status(500).json(sanitizeError(e));
+    sendMutationError(res, e);
   }
 });
 
@@ -344,15 +415,23 @@ router.post("/mkdir", async (req, res) => {
   }
 
   try {
-    await supersedePending(resolved, () =>
-      fs.promises.mkdir(resolved, { recursive: !!req.body.recursive }),
+    const result = await serializeMutation(req._vaultId, () =>
+      supersedePending(resolved, async () => {
+        await fs.promises.mkdir(resolved, { recursive: !!req.body.recursive });
+        const { stat, revision } = await statWithRevision(resolved);
+        return { mtime: stat.mtimeMs, revision };
+      }),
     );
 
     const rel = toRelative(req._vaultRoot, resolved);
 
-    res.json({ ok: true });
+    res.json({ ok: true, revision: result.revision });
 
-    applyToTree(req, { type: "folder-created", path: rel });
+    applyToTree(req, {
+      type: "folder-created",
+      path: rel,
+      stat: { mtime: result.mtime, revision: result.revision },
+    });
   } catch (e) {
     res.status(500).json(sanitizeError(e));
   }
@@ -389,13 +468,23 @@ router.post("/rename", async (req, res) => {
   }
 
   try {
-    await flushPendingSubtree(oldResolved);
-    // Drop the destination's buffer so a stale write cannot land on the renamed file.
-    await supersedePending(newResolved, () =>
-      fs.promises.rename(oldResolved, newResolved),
-    );
+    const result = await serializeMutation(req._vaultId, async () => {
+      await assertRevision(oldResolved, req.body.sourceRevision);
+      await flushPendingSubtree(oldResolved);
 
-    res.json({ ok: true });
+      return supersedePending(newResolved, async () => {
+        if (oldResolved !== newResolved) {
+          await assertDestination(newResolved, req.body);
+        }
+
+        await fs.promises.rename(oldResolved, newResolved);
+        const { stat, revision } = await statWithRevision(newResolved);
+
+        return { revision, stat };
+      });
+    });
+
+    res.json({ ok: true, revision: result.revision });
 
     applyToTree(
       req,
@@ -403,10 +492,12 @@ router.post("/rename", async (req, res) => {
         toRelative(vaultRoot, oldResolved),
         toRelative(vaultRoot, newResolved),
         newResolved,
+        result.stat,
+        result.revision,
       ),
     );
   } catch (e) {
-    res.status(500).json(sanitizeError(e));
+    sendMutationError(res, e);
   }
 });
 
@@ -438,19 +529,28 @@ router.post("/copyFile", async (req, res) => {
   }
 
   try {
-    await flushPending(srcResolved);
-    await supersedePending(destResolved, () =>
-      fs.promises.copyFile(srcResolved, destResolved),
-    );
+    const result = await serializeMutation(req._vaultId, async () => {
+      await assertRevision(srcResolved, req.body.sourceRevision);
+      await flushPending(srcResolved);
 
-    res.json({ ok: true });
+      return supersedePending(destResolved, async () => {
+        await assertDestination(destResolved, req.body);
+        await atomicCopyFile(srcResolved, destResolved);
+
+        const { stat, revision } = await statWithRevision(destResolved);
+        return statPayload(stat, revision);
+      });
+    });
+
+    res.json({ ok: true, ...result });
 
     applyToTree(req, {
       type: "modified",
       path: toRelative(vaultRoot, destResolved),
+      stat: result,
     });
   } catch (e) {
-    res.status(500).json(sanitizeError(e));
+    sendMutationError(res, e);
   }
 });
 
@@ -465,12 +565,10 @@ router.delete("/unlink", async (req, res) => {
   const rel = toRelative(req._vaultRoot, resolved);
 
   try {
-    await supersedePending(resolved, () =>
-      fs.promises.unlink(resolved).catch((e) => {
-        // already gone counts as deleted
-        if (e.code !== "ENOENT") {
-          throw e;
-        }
+    await serializeMutation(req._vaultId, () =>
+      supersedePending(resolved, async () => {
+        await assertRevision(resolved, req.query.expectedRevision);
+        await fs.promises.unlink(resolved);
       }),
     );
 
@@ -478,7 +576,7 @@ router.delete("/unlink", async (req, res) => {
 
     applyToTree(req, { type: "deleted", path: rel });
   } catch (e) {
-    res.status(500).json(sanitizeError(e));
+    sendMutationError(res, e);
   }
 });
 
@@ -491,7 +589,12 @@ router.delete("/rmdir", async (req, res) => {
   }
 
   try {
-    await supersedePendingSubtree(resolved, () => fs.promises.rmdir(resolved));
+    await serializeMutation(req._vaultId, () =>
+      supersedePendingSubtree(resolved, async () => {
+        await assertRevision(resolved, req.query.expectedRevision);
+        await fs.promises.rmdir(resolved);
+      }),
+    );
 
     const rel = toRelative(req._vaultRoot, resolved);
 
@@ -499,7 +602,7 @@ router.delete("/rmdir", async (req, res) => {
 
     applyToTree(req, { type: "deleted", path: rel });
   } catch (e) {
-    res.status(500).json(sanitizeError(e));
+    sendMutationError(res, e);
   }
 });
 
@@ -513,13 +616,16 @@ router.delete("/rm", async (req, res) => {
 
   try {
     const recursive = req.query.recursive === "true";
-    const remove = () => fs.promises.rm(resolved, { recursive });
+    const remove = async () => {
+      await assertRevision(resolved, req.query.expectedRevision);
+      await fs.promises.rm(resolved, { recursive });
+    };
 
-    if (recursive) {
-      await supersedePendingSubtree(resolved, remove);
-    } else {
-      await supersedePending(resolved, remove);
-    }
+    await serializeMutation(req._vaultId, () =>
+      recursive
+        ? supersedePendingSubtree(resolved, remove)
+        : supersedePending(resolved, remove),
+    );
 
     const rel = toRelative(req._vaultRoot, resolved);
 
@@ -527,7 +633,7 @@ router.delete("/rm", async (req, res) => {
 
     applyToTree(req, { type: "deleted", path: rel });
   } catch (e) {
-    res.status(500).json(sanitizeError(e));
+    sendMutationError(res, e);
   }
 });
 
@@ -556,17 +662,33 @@ router.post("/utimes", async (req, res) => {
   }
 
   try {
-    await flushPending(resolved);
-    await fs.promises.utimes(
-      resolved,
-      req.body.atime / 1000,
-      req.body.mtime / 1000,
-    );
+    const stat = await serializeMutation(req._vaultId, async () => {
+      if (!req.body.expectedRevision) {
+        // Preserve the usual ENOENT response for a missing path. Existing
+        // paths still require an explicit revision before mutation.
+        await fs.promises.stat(resolved);
+      }
 
-    const stat = await fs.promises.stat(resolved);
+      await assertRevision(resolved, req.body.expectedRevision);
+      await flushPending(resolved);
+      await fs.promises.utimes(
+        resolved,
+        req.body.atime / 1000,
+        req.body.mtime / 1000,
+      );
+
+      return fs.promises.stat(resolved);
+    });
 
     if (stat.isDirectory()) {
-      res.json({ type: "directory" });
+      const revision = revisionOfStat(stat);
+
+      res.json({ type: "directory", revision });
+      applyToTree(req, {
+        type: "folder-created",
+        path: toRelative(req._vaultRoot, resolved),
+        stat: { mtime: stat.mtimeMs, revision },
+      });
       return;
     }
 
@@ -574,6 +696,7 @@ router.post("/utimes", async (req, res) => {
       size: stat.size,
       mtime: stat.mtimeMs,
       ctime: creationTime(stat),
+      revision: revisionOfStat(stat),
     };
 
     res.json({ type: "file", ...times });
@@ -584,7 +707,7 @@ router.post("/utimes", async (req, res) => {
       stat: times,
     });
   } catch (e) {
-    res.status(e.code === "ENOENT" ? 404 : 500).json(sanitizeError(e));
+    sendMutationError(res, e);
   }
 });
 

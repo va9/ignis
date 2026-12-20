@@ -103,7 +103,9 @@ describe("promises directory mutations honor path resolvers", () => {
     await fs.rmdir("logical/dir");
 
     expect(deps.store.has("physical/dir")).toBe(false);
-    expect(deps.transport.rmdir).toHaveBeenCalledWith("physical/dir");
+    expect(deps.transport.rmdir).toHaveBeenCalledWith("physical/dir", {
+      expectedRevision: undefined,
+    });
     expect(isRecentSentOp("physical/dir")).toBe(true);
   });
 });
@@ -121,7 +123,9 @@ describe("promises rmdir", () => {
 
     await fs.rmdir("dir", { recursive: true });
 
-    expect(deps.transport.rm).toHaveBeenCalledWith("dir", true);
+    expect(deps.transport.rm).toHaveBeenCalledWith("dir", true, {
+      expectedRevision: undefined,
+    });
     expect(deps.transport.rmdir).not.toHaveBeenCalled();
   });
 
@@ -332,7 +336,11 @@ describe("promises copyFile", () => {
     metadataCache.set("physical.md", { type: "file", size: 1 });
     await fs.copyFile("logical.md", "dest.md");
 
-    expect(transport.copyFile).toHaveBeenCalledWith("physical.md", "dest.md");
+    expect(transport.copyFile).toHaveBeenCalledWith("physical.md", "dest.md", {
+      sourceRevision: undefined,
+      destRevision: undefined,
+      destExpectedAbsent: true,
+    });
   });
 
   it("drops the content cached for the destination when the source's content is not cached", async () => {

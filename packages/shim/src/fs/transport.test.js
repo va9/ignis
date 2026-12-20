@@ -235,6 +235,30 @@ describe("transport error status", () => {
     });
   });
 
+  it("keeps revision conflict details on the client error", async () => {
+    fetchMock.mockResolvedValue(
+      response({
+        status: 409,
+        body: {
+          error: "File changed on the server",
+          code: "ESTALE",
+          expectedRevision: "r1",
+          actualRevision: "r2",
+        },
+      }),
+    );
+
+    const error = await transport.writeFile("a.md", "x").catch((e) => e);
+
+    expect(error).toMatchObject({
+      code: "ESTALE",
+      status: 409,
+      permanent: true,
+      expectedRevision: "r1",
+      actualRevision: "r2",
+    });
+  });
+
   it("marks a proxy's 413 without a JSON body permanent", async () => {
     fetchMock.mockResolvedValue(
       response({

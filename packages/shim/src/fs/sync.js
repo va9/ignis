@@ -24,10 +24,17 @@ export function createFsSync(metadataCache, contentCache, transport) {
 
   function appendFileSync(path, data) {
     const resolved = resolvePath(path);
+    const expectedRevision = metadataCache.get(resolved)?.revision;
 
-    commitAppend(resolved, data, () => transport.appendFile(resolved, data), {
-      silent: true,
-    }).catch((e) => {
+    commitAppend(
+      resolved,
+      data,
+      () =>
+        expectedRevision
+          ? transport.appendFile(resolved, data, { expectedRevision })
+          : transport.appendFile(resolved, data),
+      { silent: true },
+    ).catch((e) => {
       console.error(
         "[shim:fs] appendFileSync background append failed:",
         resolved,
@@ -190,7 +197,9 @@ export function createFsSync(metadataCache, contentCache, transport) {
       const encoding =
         typeof options === "object" ? options?.encoding : options;
       const resolved = resolvePath(path);
-      const expectedAbsent = !metadataCache.has(resolved);
+      const previous = metadataCache.get(resolved);
+      const expectedAbsent = !previous;
+      const expectedRevision = previous?.revision;
       const transformed = applyWriteTransform(resolved, data);
 
       contentCache.set(resolved, transformed);
@@ -204,7 +213,8 @@ export function createFsSync(metadataCache, contentCache, transport) {
         type: "file",
         size,
         mtime: Date.now(),
-        ctime: metadataCache.get(resolved)?.ctime || Date.now(),
+        ctime: previous?.ctime || Date.now(),
+        revision: expectedRevision,
       };
 
       const applyResult = (result) => {
@@ -219,6 +229,7 @@ export function createFsSync(metadataCache, contentCache, transport) {
           size: result.size || size,
           mtime: result.mtime,
           ctime: written.ctime,
+          revision: result.revision,
         });
       };
 
@@ -232,14 +243,18 @@ export function createFsSync(metadataCache, contentCache, transport) {
       enqueueWrite(resolved, transformed, encoding, applyResult, {
         silent: true,
         expectedAbsent,
+        expectedRevision,
       }).catch(() => {});
     },
 
     unlinkSync(path) {
       const resolved = resolvePath(path);
+      const expectedRevision = metadataCache.get(resolved)?.revision;
 
       // Fire-and-forget. suppress ENOENT (file already gone)
-      commitRemove(resolved, () => transport.unlink(resolved)).catch((e) => {
+      commitRemove(resolved, () =>
+        transport.unlink(resolved, { expectedRevision }),
+      ).catch((e) => {
         if (e.code !== "ENOENT") {
           console.error(
             "[shim:fs] unlinkSync background delete failed:",
@@ -269,10 +284,20 @@ export function createFsSync(metadataCache, contentCache, transport) {
       markSentOp(resolved);
       metadataCache.set(resolved, { type: "directory" });
 
-      enqueueMutation([resolved], () => {
+      enqueueMutation([resolved], async () => {
         markSentOp(resolved);
 
-        return transport.mkdir(resolved, recursive);
+        const result = await transport.mkdir(resolved, recursive);
+        const current = metadataCache.get(resolved);
+
+        if (current?.type === "directory") {
+          metadataCache.set(resolved, {
+            ...current,
+            revision: result?.revision,
+          });
+        }
+
+        return result;
       }).catch((e) => {
         console.error(
           "[shim:fs] mkdirSync background create failed:",
@@ -293,8 +318,12 @@ export function createFsSync(metadataCache, contentCache, transport) {
         throw e;
       }
 
+      const expectedRevision = metadataCache.get(resolved)?.revision;
+
       commitRemove(resolved, () =>
-        recursive ? transport.rm(resolved, true) : transport.rmdir(resolved),
+        recursive
+          ? transport.rm(resolved, true, { expectedRevision })
+          : transport.rmdir(resolved, { expectedRevision }),
       ).catch((e) => {
         console.error(
           "[shim:fs] rmdirSync background remove failed:",
@@ -309,9 +338,12 @@ export function createFsSync(metadataCache, contentCache, transport) {
         typeof options === "object" ? !!options.recursive : false;
 
       const resolved = resolvePath(path);
+      const expectedRevision = metadataCache.get(resolved)?.revision;
 
-      commitRemove(resolved, () => transport.rm(resolved, recursive)).catch(
-        (e) => {
+      commitRemove(
+        resolved,
+        () => transport.rm(resolved, recursive, { expectedRevision }),
+      ).catch((e) => {
           console.error(
             "[shim:fs] rmSync background remove failed:",
             resolved,
@@ -324,9 +356,15 @@ export function createFsSync(metadataCache, contentCache, transport) {
     renameSync(oldPath, newPath) {
       const resolvedOld = resolvePath(oldPath);
       const resolvedNew = resolvePath(newPath);
+      const sourceRevision = metadataCache.get(resolvedOld)?.revision;
+      const destination = metadataCache.get(resolvedNew);
 
       commitRename(resolvedOld, resolvedNew, () =>
-        transport.rename(resolvedOld, resolvedNew),
+        transport.rename(resolvedOld, resolvedNew, {
+          sourceRevision,
+          destRevision: destination?.revision,
+          destExpectedAbsent: !destination,
+        }),
       ).catch((e) => {
         console.error(
           "[shim:fs] renameSync background rename failed:",
@@ -339,9 +377,15 @@ export function createFsSync(metadataCache, contentCache, transport) {
     copyFileSync(src, dest) {
       const resolvedSrc = resolvePath(src);
       const resolvedDest = resolvePath(dest);
+      const sourceRevision = metadataCache.get(resolvedSrc)?.revision;
+      const destination = metadataCache.get(resolvedDest);
 
       commitCopy(resolvedSrc, resolvedDest, () =>
-        transport.copyFile(resolvedSrc, resolvedDest),
+        transport.copyFile(resolvedSrc, resolvedDest, {
+          sourceRevision,
+          destRevision: destination?.revision,
+          destExpectedAbsent: !destination,
+        }),
       ).catch((e) => {
         console.error(
           "[shim:fs] copyFileSync background copy failed:",

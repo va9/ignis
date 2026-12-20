@@ -80,16 +80,86 @@ const postJson = (p, body) =>
     body: JSON.stringify({ vault: VAULT_ID, ...body }),
   });
 
-const writeFile = (p, content, options = {}) =>
-  postJson("writeFile", { path: p, content, ...options });
+const getRevision = async (p) => {
+  const res = await fetch(u(`stat?${q(p)}`));
+
+  if (res.status === 404) {
+    return null;
+  }
+
+  expect(res.ok).toBe(true);
+  return (await res.json()).revision;
+};
+const writeFile = async (p, content, options = {}) => {
+  if (
+    options.expectedAbsent === undefined &&
+    options.expectedRevision === undefined
+  ) {
+    const revision = !p || p.includes("..") ? null : await getRevision(p);
+    options = revision
+      ? { ...options, expectedRevision: revision }
+      : { ...options, expectedAbsent: true };
+  }
+
+  return postJson("writeFile", { path: p, content, ...options });
+};
 const mkdir = (p) => postJson("mkdir", { path: p });
-const rename = (oldPath, newPath) => postJson("rename", { oldPath, newPath });
-const copyFile = (src, dest) => postJson("copyFile", { src, dest });
-const appendFile = (p, content) => postJson("appendFile", { path: p, content });
-const unlink = (p) => fetch(u(`unlink?${q(p)}`), { method: "DELETE" });
-const rmdir = (p) => fetch(u(`rmdir?${q(p)}`), { method: "DELETE" });
-const rmRecursive = (p) =>
-  fetch(u(`rm?${q(p)}&recursive=true`), { method: "DELETE" });
+const rename = async (oldPath, newPath, options = {}) => {
+  const sourceRevision =
+    options.sourceRevision ??
+    (!oldPath || oldPath.includes("..") ? "invalid" : await getRevision(oldPath));
+  const destRevision =
+    options.destRevision ??
+    (!newPath || newPath.includes("..") ? null : await getRevision(newPath));
+
+  return postJson("rename", {
+    oldPath,
+    newPath,
+    sourceRevision,
+    ...(destRevision
+      ? { destRevision }
+      : { destExpectedAbsent: true }),
+    ...options,
+  });
+};
+const copyFile = async (src, dest, options = {}) => {
+  const sourceRevision =
+    options.sourceRevision ??
+    (!src || src.includes("..") ? "invalid" : await getRevision(src));
+  const destRevision =
+    options.destRevision ??
+    (!dest || dest.includes("..") ? null : await getRevision(dest));
+
+  return postJson("copyFile", {
+    src,
+    dest,
+    sourceRevision,
+    ...(destRevision
+      ? { destRevision }
+      : { destExpectedAbsent: true }),
+    ...options,
+  });
+};
+const appendFile = async (p, content, options = {}) =>
+  postJson("appendFile", {
+    path: p,
+    content,
+    expectedRevision: options.expectedRevision ?? (await getRevision(p)),
+    ...options,
+  });
+const remove = async (route, p, extra = "", options = {}) => {
+  const expectedRevision =
+    options.expectedRevision ?? (await getRevision(p));
+
+  return fetch(
+    u(`${route}?${q(p)}&expectedRevision=${encodeURIComponent(expectedRevision)}${extra}`),
+    { method: "DELETE" },
+  );
+};
+const unlink = (p, options) => remove("unlink", p, "", options);
+const rmdir = (p, options) => remove("rmdir", p, "", options);
+const rmRecursive = (p, options) =>
+  remove("rm", p, "&recursive=true", options);
 
 const settle = async () => {
   await sleep(30);
@@ -99,7 +169,8 @@ const settle = async () => {
 // Seed a buffered write: first write hits disk, second is held in the coalescer buffer.
 async function bufferWrite(p, first, second) {
   await writeFile(p, first);
-  await writeFile(p, second);
+  await writeCoalescer.writeCoalesced(abs(p), first, "utf-8");
+  await writeCoalescer.writeCoalesced(abs(p), second, "utf-8");
   expect(writeCoalescer.getPending(abs(p))).not.toBeNull();
 }
 
@@ -213,6 +284,7 @@ describe("appendFile route", () => {
       path: "a.bin",
       content: Buffer.from([3, 255]).toString("base64"),
       base64: true,
+      expectedRevision: await getRevision("a.bin"),
     });
 
     expect(res.ok).toBe(true);
@@ -238,8 +310,176 @@ describe("writeFile creation precondition", () => {
     });
 
     expect(res.status).toBe(409);
-    await expect(res.json()).resolves.toMatchObject({ code: "EEXIST" });
+    await expect(res.json()).resolves.toMatchObject({ code: "ESTALE" });
     expect(onDisk("wake-race.md")).toBe("content from another client");
+  });
+});
+
+describe("mutation revision preconditions", () => {
+  it("rejects a stale edit and preserves the newer content", async () => {
+    await writeFile("note.md", "original");
+    const sharedRevision = await getRevision("note.md");
+
+    const first = await writeFile("note.md", "newer", {
+      expectedRevision: sharedRevision,
+    });
+    const stale = await writeFile("note.md", "stale", {
+      expectedRevision: sharedRevision,
+    });
+
+    expect(first.ok).toBe(true);
+    expect(stale.status).toBe(409);
+    await expect(stale.json()).resolves.toMatchObject({
+      code: "ESTALE",
+      expectedRevision: sharedRevision,
+    });
+    expect(onDisk("note.md")).toBe("newer");
+  });
+
+  it("serializes simultaneous edits that share one revision", async () => {
+    await writeFile("note.md", "original");
+    const sharedRevision = await getRevision("note.md");
+    const contents = ["client one", "client two"];
+
+    const responses = await Promise.all(
+      contents.map((content) =>
+        postJson("writeFile", {
+          path: "note.md",
+          content,
+          expectedRevision: sharedRevision,
+        }),
+      ),
+    );
+
+    expect(responses.map((res) => res.status).sort()).toEqual([200, 409]);
+    const winner = responses.findIndex((res) => res.status === 200);
+    expect(onDisk("note.md")).toBe(contents[winner]);
+  });
+
+  it("requires a revision for an existing-file write", async () => {
+    fs.writeFileSync(abs("note.md"), "original");
+
+    const res = await postJson("writeFile", {
+      path: "note.md",
+      content: "unconditional",
+    });
+
+    expect(res.status).toBe(428);
+    await expect(res.json()).resolves.toMatchObject({
+      code: "EREVISIONREQUIRED",
+    });
+    expect(onDisk("note.md")).toBe("original");
+  });
+
+  it("rejects a stale append", async () => {
+    await writeFile("note.md", "original");
+    const staleRevision = await getRevision("note.md");
+    await writeFile("note.md", "newer", {
+      expectedRevision: staleRevision,
+    });
+
+    const res = await appendFile("note.md", " stale", {
+      expectedRevision: staleRevision,
+    });
+
+    expect(res.status).toBe(409);
+    expect(onDisk("note.md")).toBe("newer");
+  });
+
+  it("rejects a rename when its source changed", async () => {
+    await writeFile("source.md", "original");
+    const staleRevision = await getRevision("source.md");
+    await writeFile("source.md", "newer", {
+      expectedRevision: staleRevision,
+    });
+
+    const res = await rename("source.md", "dest.md", {
+      sourceRevision: staleRevision,
+    });
+
+    expect(res.status).toBe(409);
+    expect(onDisk("source.md")).toBe("newer");
+    expect(exists("dest.md")).toBe(false);
+  });
+
+  it("rejects a rename when its destination changed", async () => {
+    await writeFile("source.md", "source");
+    await writeFile("dest.md", "old destination");
+    const staleDestination = await getRevision("dest.md");
+    await writeFile("dest.md", "new destination", {
+      expectedRevision: staleDestination,
+    });
+
+    const res = await rename("source.md", "dest.md", {
+      destRevision: staleDestination,
+      destExpectedAbsent: false,
+    });
+
+    expect(res.status).toBe(409);
+    expect(onDisk("source.md")).toBe("source");
+    expect(onDisk("dest.md")).toBe("new destination");
+  });
+
+  it("rejects a copy when its source changed", async () => {
+    await writeFile("source.md", "original");
+    const staleSource = await getRevision("source.md");
+    await writeFile("source.md", "newer", {
+      expectedRevision: staleSource,
+    });
+
+    const res = await copyFile("source.md", "dest.md", {
+      sourceRevision: staleSource,
+    });
+
+    expect(res.status).toBe(409);
+    expect(exists("dest.md")).toBe(false);
+  });
+
+  it("rejects a copy when its destination changed", async () => {
+    await writeFile("source.md", "source");
+    await writeFile("dest.md", "old destination");
+    const staleDestination = await getRevision("dest.md");
+    await writeFile("dest.md", "new destination", {
+      expectedRevision: staleDestination,
+    });
+
+    const res = await copyFile("source.md", "dest.md", {
+      destRevision: staleDestination,
+      destExpectedAbsent: false,
+    });
+
+    expect(res.status).toBe(409);
+    expect(onDisk("dest.md")).toBe("new destination");
+  });
+
+  it("rejects a stale delete", async () => {
+    await writeFile("note.md", "original");
+    const staleRevision = await getRevision("note.md");
+    await writeFile("note.md", "newer", {
+      expectedRevision: staleRevision,
+    });
+
+    const res = await unlink("note.md", { expectedRevision: staleRevision });
+
+    expect(res.status).toBe(409);
+    expect(onDisk("note.md")).toBe("newer");
+  });
+
+  it("rejects stale timestamps", async () => {
+    await writeFile("note.md", "original");
+    const staleRevision = await getRevision("note.md");
+    await writeFile("note.md", "newer", {
+      expectedRevision: staleRevision,
+    });
+
+    const res = await postJson("utimes", {
+      path: "note.md",
+      atime: Date.now(),
+      mtime: Date.now(),
+      expectedRevision: staleRevision,
+    });
+
+    expect(res.status).toBe(409);
   });
 });
 
@@ -537,8 +777,8 @@ describe("mutation routes apply to a watched vault's tree", () => {
       spy.mockRestore();
     }
 
-    expect(current["a"]).toEqual({ type: "directory" });
-    expect(current["a/b"]).toEqual({ type: "directory" });
+    expect(current["a"]).toMatchObject({ type: "directory" });
+    expect(current["a/b"]).toMatchObject({ type: "directory" });
     expect(current["a/b/c.md"]).toMatchObject({ type: "file" });
     expect(crawlLines()).toEqual([]);
   });
@@ -575,7 +815,7 @@ describe("mutation routes apply to a watched vault's tree", () => {
     expect(crawlLines()).toEqual([]);
   });
 
-  it("records the size a pending write reports, not the size on disk", async () => {
+  it("keeps the confirmed size until a pending legacy write flushes", async () => {
     await tree();
 
     const spy = captureLogs();
@@ -590,7 +830,7 @@ describe("mutation routes apply to a watched vault's tree", () => {
       spy.mockRestore();
     }
 
-    expect(node.size).toBe(Buffer.byteLength("v2buffered"));
+    expect(node.size).toBe(Buffer.byteLength("v1"));
     expect(fs.statSync(abs("x.md")).size).toBe(Buffer.byteLength("v1"));
     expect(crawlLines()).toEqual([]);
   });
@@ -613,8 +853,8 @@ describe("mutation routes apply to a watched vault's tree", () => {
     }
 
     expect(crawlLines()).toEqual([]);
-    expect(current["dst"]).toEqual({ type: "directory" });
-    expect(current["dst/deep"]).toEqual({ type: "directory" });
+    expect(current["dst"]).toMatchObject({ type: "directory" });
+    expect(current["dst/deep"]).toMatchObject({ type: "directory" });
     expect(current["dst/deep/note.md"]).toMatchObject({ type: "file" });
     expect(
       Object.keys(current).filter((k) => k === "src" || k.startsWith("src/")),
@@ -664,8 +904,14 @@ describe("bootstrap cache walkTree", () => {
 
 describe("utimes route", () => {
   const TOUCHED_MS = 1783339200123;
-  const utimes = (p, mtime) =>
-    postJson("utimes", { path: p, atime: mtime, mtime });
+  const utimes = async (p, mtime, options = {}) =>
+    postJson("utimes", {
+      path: p,
+      atime: mtime,
+      mtime,
+      expectedRevision: options.expectedRevision ?? (await getRevision(p)),
+      ...options,
+    });
 
   beforeEach(() => {
     bootstrapCache.invalidateAll();

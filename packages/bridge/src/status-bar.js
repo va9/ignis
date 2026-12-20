@@ -49,7 +49,7 @@ function initStatusBar(plugin) {
   }
 
   // A give-up replaces any prior Notice so the count stays current instead of stacking one per write.
-  function showFailureNotice() {
+  function showFailureNotice(error) {
     const count = writes.listFailed().length;
 
     if (count === 0) {
@@ -63,7 +63,11 @@ function initStatusBar(plugin) {
     const frag = document.createDocumentFragment();
 
     const text = document.createElement("div");
-    text.textContent = `Ignis: ${count} change${count === 1 ? "" : "s"} could not be saved after repeated retries.`;
+    const conflict = error?.code === "ESTALE";
+
+    text.textContent = conflict
+      ? "Ignis: This note changed on the server. Your stale change was not saved. Reload to use the current version."
+      : `Ignis: ${count} change${count === 1 ? "" : "s"} could not be saved after repeated retries.`;
     frag.appendChild(text);
 
     const actions = document.createElement("div");
@@ -83,7 +87,9 @@ function initStatusBar(plugin) {
     reload.textContent = "Reload";
     reload.addEventListener("click", () => window.location.reload());
 
-    actions.appendChild(retry);
+    if (!conflict) {
+      actions.appendChild(retry);
+    }
     actions.appendChild(reload);
     frag.appendChild(actions);
 
@@ -119,7 +125,9 @@ function initStatusBar(plugin) {
       render();
     });
 
-    unsubFailure = writes.onFailure(() => showFailureNotice());
+    unsubFailure = writes.onFailure((_path, error) =>
+      showFailureNotice(error),
+    );
     unsubFailureChange = writes.onFailureChange(() => reconcileFailureNotice());
   }
 

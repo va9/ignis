@@ -5,6 +5,7 @@ const { toVaultRel } = require("./path-utils");
 const { creationTime } = require("./file-times");
 
 const DEFAULT_IGNORED_PATHS = [".git"];
+const INTERNAL_TEMP_PREFIX = ".ignis-tmp-";
 
 function compileIgnoreList(patterns) {
   // escape '#' to avoid treating it like a gitignore comment
@@ -37,6 +38,10 @@ function isIgnoredPath(p) {
 
   if (rel === "") {
     return false;
+  }
+
+  if (rel.split("/").some((part) => part.startsWith(INTERNAL_TEMP_PREFIX))) {
+    return true;
   }
 
   try {
@@ -150,6 +155,7 @@ function startWatching(vaultId, vaultPath) {
         size: stat.size,
         mtime: stat.mtimeMs,
         ctime: creationTime(stat),
+        revision: require("./revision").revisionOfStat(stat),
       };
     }
 

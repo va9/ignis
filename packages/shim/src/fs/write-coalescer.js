@@ -19,6 +19,7 @@ let transport = null;
 let listenersBound = false;
 const pending = new Map(); // path -> { data, encoding, onResult, opts, quiet, max }
 const tails = new Map(); // path -> promise of the last operation queued on that path
+const confirmedRevisions = new Map(); // path -> latest revision returned by this client's write chain
 
 // Set by init.js on the bootstrap path, cleared at layout-ready.
 export function isBooting() {
@@ -52,14 +53,22 @@ export function initWriteCoalescer(t) {
 
 function performWrite(path, data, encoding, onResult, opts) {
   markSentOp(path, { replyHasStat: true });
-  const track = trackWrite(path, opts);
-  const write = opts?.expectedAbsent
-    ? transport.writeFile(path, data, encoding, { expectedAbsent: true })
-    : transport.writeFile(path, data, encoding);
+  const expectedRevision =
+    confirmedRevisions.get(path) ?? opts?.expectedRevision;
+  const precondition = {
+    expectedAbsent: opts?.expectedAbsent === true,
+    expectedRevision,
+  };
+  const track = trackWrite(path, { ...opts, ...precondition });
+  const write = transport.writeFile(path, data, encoding, precondition);
 
   return write.then(
     (result) => {
       confirmSentOp(path, result);
+
+      if (result?.revision) {
+        confirmedRevisions.set(path, result.revision);
+      }
       track.success();
 
       if (result && result.mtime && onResult) {
@@ -144,6 +153,10 @@ export function enqueueMutation(
     .then(() => Promise.all(dependentPaths.map(retryNow)))
     .then(run)
     .then((value) => {
+      for (const path of paths) {
+        forgetConfirmedRevision(path);
+      }
+
       for (const path of supersededPaths) {
         dropRetries(path);
       }
@@ -238,6 +251,16 @@ export function hasUnconfirmedWrite(path) {
   );
 }
 
+export function forgetConfirmedRevision(path) {
+  const norm = normalize(path);
+
+  for (const key of confirmedRevisions.keys()) {
+    if (isPathInSubtree(key, norm)) {
+      confirmedRevisions.delete(key);
+    }
+  }
+}
+
 function flushAll() {
   for (const path of Array.from(pending.keys())) {
     flushPending(path);
@@ -253,4 +276,5 @@ export function _reset() {
 
   pending.clear();
   tails.clear();
+  confirmedRevisions.clear();
 }

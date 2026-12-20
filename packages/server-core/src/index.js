@@ -13,6 +13,8 @@ const { resolveBinary } = require("./exec/resolve-binary");
 const { createExecBroker } = require("./exec/broker");
 const { checkEnvName } = require("./exec/child-env");
 const { createHostAllowlist } = require("./host-allowlist");
+const revision = require("./revision");
+const atomicFile = require("./atomic-file");
 
 module.exports = {
   writeCoalescer,
@@ -28,4 +30,6 @@ module.exports = {
   createExecBroker,
   checkEnvName,
   createHostAllowlist,
+  revision,
+  atomicFile,
 };

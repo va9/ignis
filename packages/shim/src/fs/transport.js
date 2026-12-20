@@ -56,11 +56,16 @@ function isPermanentStatus(status) {
   return status >= 400 && status < 500 && status !== 408 && status !== 429;
 }
 
-function statusError(status, message, code) {
+function statusError(status, message, code, details) {
   const e = requestError(message, code);
 
   e.status = status;
   e.permanent = isPermanentStatus(status);
+
+  if (details) {
+    e.expectedRevision = details.expectedRevision;
+    e.actualRevision = details.actualRevision;
+  }
 
   return e;
 }
@@ -88,7 +93,9 @@ async function request(method, endpoint, params = {}, { accept, headers }) {
     }
 
     for (const [key, val] of Object.entries(params)) {
-      url.searchParams.set(key, val);
+      if (val !== undefined && val !== null) {
+        url.searchParams.set(key, val);
+      }
     }
   } else {
     options.headers = { "Content-Type": "application/json" };
@@ -141,6 +148,7 @@ async function request(method, endpoint, params = {}, { accept, headers }) {
       res.status,
       err.error || res.statusText,
       err.code || "UNKNOWN",
+      err,
     );
   }
 
@@ -168,7 +176,9 @@ function requestSync(
     }
 
     for (const [key, val] of Object.entries(params)) {
-      url.searchParams.set(key, val);
+      if (val !== undefined && val !== null) {
+        url.searchParams.set(key, val);
+      }
     }
   }
 
@@ -199,6 +209,7 @@ function requestSync(
         xhr.status,
         body.error || "Request failed",
         body.code || "UNKNOWN",
+        body,
       );
     } catch {
       err = statusError(xhr.status, "Request failed: " + xhr.status, "UNKNOWN");
@@ -260,17 +271,20 @@ export const transport = {
 
     if (options?.expectedAbsent) {
       params.expectedAbsent = true;
+    } else if (options?.expectedRevision) {
+      params.expectedRevision = options.expectedRevision;
     }
 
     return requestJson("POST", "/writeFile", params);
   },
 
-  async appendFile(path, content) {
+  async appendFile(path, content, options) {
     const isText = typeof content === "string";
     return requestJson("POST", "/appendFile", {
       path: normPath(path),
       content: isText ? content : uint8ToBase64(content),
       base64: !isText,
+      expectedRevision: options?.expectedRevision,
     });
   },
 
@@ -278,32 +292,45 @@ export const transport = {
     return requestJson("POST", "/mkdir", { path: normPath(path), recursive });
   },
 
-  async rename(oldPath, newPath) {
+  async rename(oldPath, newPath, options = {}) {
     return requestJson("POST", "/rename", {
       oldPath: normPath(oldPath),
       newPath: normPath(newPath),
+      sourceRevision: options.sourceRevision,
+      destRevision: options.destRevision,
+      destExpectedAbsent: options.destExpectedAbsent === true,
     });
   },
 
-  async copyFile(src, dest) {
+  async copyFile(src, dest, options = {}) {
     return requestJson("POST", "/copyFile", {
       src: normPath(src),
       dest: normPath(dest),
+      sourceRevision: options.sourceRevision,
+      destRevision: options.destRevision,
+      destExpectedAbsent: options.destExpectedAbsent === true,
     });
   },
 
-  async unlink(path) {
-    return requestJson("DELETE", "/unlink", { path: normPath(path) });
+  async unlink(path, options = {}) {
+    return requestJson("DELETE", "/unlink", {
+      path: normPath(path),
+      expectedRevision: options.expectedRevision,
+    });
   },
 
-  async rmdir(path) {
-    return requestJson("DELETE", "/rmdir", { path: normPath(path) });
+  async rmdir(path, options = {}) {
+    return requestJson("DELETE", "/rmdir", {
+      path: normPath(path),
+      expectedRevision: options.expectedRevision,
+    });
   },
 
-  async rm(path, recursive) {
+  async rm(path, recursive, options = {}) {
     return requestJson("DELETE", "/rm", {
       path: normPath(path),
       recursive: recursive ? "true" : "false",
+      expectedRevision: options.expectedRevision,
     });
   },
 
@@ -311,11 +338,12 @@ export const transport = {
     return requestJson("GET", "/access", { path: normPath(path) });
   },
 
-  async utimes(path, atime, mtime) {
+  async utimes(path, atime, mtime, options = {}) {
     return requestJson("POST", "/utimes", {
       path: normPath(path),
       atime,
       mtime,
+      expectedRevision: options.expectedRevision,
     });
   },
 

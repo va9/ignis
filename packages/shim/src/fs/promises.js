@@ -38,9 +38,12 @@ export function createFsPromises(metadataCache, contentCache, transport) {
 
   async function appendFile(path, data, encoding) {
     const resolved = resolvePath(path);
+    const expectedRevision = metadataCache.get(resolved)?.revision;
 
     await commitAppend(resolved, data, () =>
-      transport.appendFile(resolved, data),
+      expectedRevision
+        ? transport.appendFile(resolved, data, { expectedRevision })
+        : transport.appendFile(resolved, data),
     );
   }
 
@@ -229,7 +232,9 @@ export function createFsPromises(metadataCache, contentCache, transport) {
       const encoding =
         typeof options === "object" ? options?.encoding : options;
       const resolved = resolvePath(path);
-      const expectedAbsent = !metadataCache.has(resolved);
+      const previous = metadataCache.get(resolved);
+      const expectedAbsent = !previous;
+      const expectedRevision = previous?.revision;
       const transformed = applyWriteTransform(resolved, data);
 
       contentCache.set(resolved, transformed);
@@ -243,7 +248,8 @@ export function createFsPromises(metadataCache, contentCache, transport) {
         type: "file",
         size,
         mtime: Date.now(),
-        ctime: metadataCache.get(resolved)?.ctime || Date.now(),
+        ctime: previous?.ctime || Date.now(),
+        revision: expectedRevision,
       };
 
       const applyResult = (result) => {
@@ -258,6 +264,7 @@ export function createFsPromises(metadataCache, contentCache, transport) {
           size: result.size || size,
           mtime: result.mtime,
           ctime: written.ctime,
+          revision: result.revision,
         });
       };
 
@@ -269,7 +276,9 @@ export function createFsPromises(metadataCache, contentCache, transport) {
           transformed,
           encoding,
           applyResult,
-          expectedAbsent ? { expectedAbsent: true } : undefined,
+          expectedAbsent
+            ? { expectedAbsent: true }
+            : { expectedRevision },
         );
         return;
       }
@@ -285,7 +294,9 @@ export function createFsPromises(metadataCache, contentCache, transport) {
           transformed,
           encoding,
           applyResult,
-          expectedAbsent ? { expectedAbsent: true } : undefined,
+          expectedAbsent
+            ? { expectedAbsent: true }
+            : { expectedRevision },
         );
       } catch {
         // The durability queue owns retrying a failed write, so resolve optimistically.
@@ -297,16 +308,25 @@ export function createFsPromises(metadataCache, contentCache, transport) {
 
     async unlink(path) {
       const resolved = resolvePath(path);
+      const expectedRevision = metadataCache.get(resolved)?.revision;
 
-      await commitRemove(resolved, () => transport.unlink(resolved));
+      await commitRemove(resolved, () =>
+        transport.unlink(resolved, { expectedRevision }),
+      );
     },
 
     async rename(oldPath, newPath) {
       const resolvedOld = resolvePath(oldPath);
       const resolvedNew = resolvePath(newPath);
+      const sourceRevision = metadataCache.get(resolvedOld)?.revision;
+      const destination = metadataCache.get(resolvedNew);
 
       await commitRename(resolvedOld, resolvedNew, () =>
-        transport.rename(resolvedOld, resolvedNew),
+        transport.rename(resolvedOld, resolvedNew, {
+          sourceRevision,
+          destRevision: destination?.revision,
+          destExpectedAbsent: !destination,
+        }),
       );
     },
 
@@ -319,10 +339,20 @@ export function createFsPromises(metadataCache, contentCache, transport) {
       markSentOp(resolved);
       metadataCache.set(resolved, { type: "directory" });
 
-      await enqueueMutation([resolved], () => {
+      await enqueueMutation([resolved], async () => {
         markSentOp(resolved);
 
-        return transport.mkdir(resolved, recursive);
+        const result = await transport.mkdir(resolved, recursive);
+        const current = metadataCache.get(resolved);
+
+        if (current?.type === "directory") {
+          metadataCache.set(resolved, {
+            ...current,
+            revision: result?.revision,
+          });
+        }
+
+        return result;
       });
     },
 
@@ -337,8 +367,12 @@ export function createFsPromises(metadataCache, contentCache, transport) {
         throw e;
       }
 
+      const expectedRevision = metadataCache.get(resolved)?.revision;
+
       await commitRemove(resolved, () =>
-        recursive ? transport.rm(resolved, true) : transport.rmdir(resolved),
+        recursive
+          ? transport.rm(resolved, true, { expectedRevision })
+          : transport.rmdir(resolved, { expectedRevision }),
       );
     },
 
@@ -348,9 +382,12 @@ export function createFsPromises(metadataCache, contentCache, transport) {
 
       const force = typeof options === "object" ? !!options.force : false;
       const resolved = resolvePath(path);
+      const expectedRevision = metadataCache.get(resolved)?.revision;
 
       try {
-        await commitRemove(resolved, () => transport.rm(resolved, recursive));
+        await commitRemove(resolved, () =>
+          transport.rm(resolved, recursive, { expectedRevision }),
+        );
       } catch (e) {
         const missingPathIgnored = force && e.code === "ENOENT";
 
@@ -363,9 +400,15 @@ export function createFsPromises(metadataCache, contentCache, transport) {
     async copyFile(src, dest) {
       const resolvedSrc = resolvePath(src);
       const resolvedDest = resolvePath(dest);
+      const sourceRevision = metadataCache.get(resolvedSrc)?.revision;
+      const destination = metadataCache.get(resolvedDest);
 
       await commitCopy(resolvedSrc, resolvedDest, () =>
-        transport.copyFile(resolvedSrc, resolvedDest),
+        transport.copyFile(resolvedSrc, resolvedDest, {
+          sourceRevision,
+          destRevision: destination?.revision,
+          destExpectedAbsent: !destination,
+        }),
       );
     },
 

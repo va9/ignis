@@ -5,6 +5,7 @@ const { cache, applyQueues, activeCrawls, nextEtag } = require("./state");
 const { toVaultRel, fromVaultRel } = require("@ignis/server-core");
 const {
   statFileNode,
+  directoryNode,
   isRepresentable,
   setNode,
   addMissingParentDirs,
@@ -106,6 +107,7 @@ async function resolveEvent(vaultPath, event) {
             size: event.stat.size,
             mtime: event.stat.mtime,
             ctime: event.stat.ctime,
+            revision: event.stat.revision,
           }
         : await statFileNode(fromVaultRel(vaultPath, relPath));
 
@@ -114,14 +116,29 @@ async function resolveEvent(vaultPath, event) {
 
     case "folder-created": {
       if (event.stat) {
-        return { type: event.type, path: relPath, mtime: event.stat.mtime };
+        return {
+          type: event.type,
+          path: relPath,
+          mtime: event.stat.mtime,
+          node: {
+            type: "directory",
+            revision: event.stat.revision,
+          },
+        };
       }
 
       const s = await fsp
         .stat(fromVaultRel(vaultPath, relPath))
         .catch(() => null);
 
-      return s ? { type: event.type, path: relPath, mtime: s.mtimeMs } : null;
+      return s
+        ? {
+            type: event.type,
+            path: relPath,
+            mtime: s.mtimeMs,
+            node: directoryNode(s),
+          }
+        : null;
     }
 
     case "deleted":
@@ -130,9 +147,30 @@ async function resolveEvent(vaultPath, event) {
     case "rename": {
       const toPath = toVaultRel(event.toPath);
 
-      return isRepresentable(toPath)
-        ? { type: event.type, path: relPath, toPath }
-        : null;
+      if (!isRepresentable(toPath)) {
+        return null;
+      }
+
+      return {
+        type: event.type,
+        path: relPath,
+        toPath,
+        node: event.stat
+          ? event.stat.type === "directory"
+            ? {
+                type: "directory",
+                revision: event.stat.revision,
+              }
+            : {
+                type: "file",
+                size: event.stat.size,
+                mtime: event.stat.mtime,
+                ctime: event.stat.ctime,
+                revision: event.stat.revision,
+              }
+          : null,
+        mtime: event.stat?.type === "directory" ? event.stat.mtime : null,
+      };
     }
 
     default:
@@ -154,9 +192,7 @@ async function applyMutationRecord(vaultPath, entry, mutationRecord) {
 
     case "folder-created": {
       const added = await addMissingParentDirs(vaultPath, entry, relPath);
-      const stored = setNode(entry.response.tree, relPath, {
-        type: "directory",
-      });
+      const stored = setNode(entry.response.tree, relPath, mutationRecord.node);
       let recorded = false;
 
       if (entry.dirMtimes[relPath] !== mutationRecord.mtime) {
@@ -171,7 +207,14 @@ async function applyMutationRecord(vaultPath, entry, mutationRecord) {
       return removePath(entry, relPath);
 
     case "rename":
-      return movePath(vaultPath, entry, relPath, mutationRecord.toPath);
+      return movePath(
+        vaultPath,
+        entry,
+        relPath,
+        mutationRecord.toPath,
+        mutationRecord.node,
+        mutationRecord.mtime,
+      );
 
     default:
       throw new Error(`unknown mutation type: ${mutationRecord.type}`);

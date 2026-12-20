@@ -7,7 +7,10 @@ import {
   markedSince,
   sentOpCount,
 } from "./echo-guard.js";
-import { hasUnconfirmedWrite } from "./write-coalescer.js";
+import {
+  forgetConfirmedRevision,
+  hasUnconfirmedWrite,
+} from "./write-coalescer.js";
 import { isPathInSubtree, normalize } from "../util/path.js";
 
 const RESYNC_DEBOUNCE_MS = 1000;
@@ -72,11 +75,13 @@ export function createWatcherClient(
     }
 
     if (stat) {
+      forgetConfirmedRevision(path);
       metadataCache.set(path, {
         type: "file",
         size: stat.size,
         mtime: stat.mtime,
         ctime: stat.ctime,
+        revision: stat.revision,
       });
     }
 
@@ -87,13 +92,17 @@ export function createWatcherClient(
   }
 
   function handleFolderCreated(msg) {
-    const { path } = msg;
+    const { path, stat } = msg;
 
     if (!path || hasLocalChange(path)) {
       return false;
     }
 
-    metadataCache.set(path, { type: "directory" });
+    forgetConfirmedRevision(path);
+    metadataCache.set(path, {
+      type: "directory",
+      revision: stat?.revision,
+    });
     fsWatch._dispatch("folder-created", path);
 
     return true;
@@ -107,11 +116,13 @@ export function createWatcherClient(
     }
 
     if (stat) {
+      forgetConfirmedRevision(path);
       metadataCache.set(path, {
         type: "file",
         size: stat.size,
         mtime: stat.mtime,
         ctime: stat.ctime,
+        revision: stat.revision,
       });
     }
 
@@ -138,11 +149,13 @@ export function createWatcherClient(
     if (meta && meta.type === "directory") {
       removed = deleteSubtreeExceptUnconfirmed(path);
     } else {
+      forgetConfirmedRevision(path);
       metadataCache.delete(path);
       removed = [path];
     }
 
     for (const key of removed) {
+      forgetConfirmedRevision(key);
       contentCache.invalidate(key);
       fsWatch._dispatch("deleted", key);
     }
@@ -196,20 +209,32 @@ export function createWatcherClient(
 
       if (!existing) {
         if (meta.type === "directory") {
-          handleFolderCreated({ path });
+          handleFolderCreated({ path, stat: meta });
         } else {
           handleCreated({
             path,
-            stat: { size: meta.size, mtime: meta.mtime, ctime: meta.ctime },
+            stat: {
+              size: meta.size,
+              mtime: meta.mtime,
+              ctime: meta.ctime,
+              revision: meta.revision,
+            },
           });
         }
       } else if (
         meta.type === "file" &&
-        (existing.mtime !== meta.mtime || existing.size !== meta.size)
+        (existing.revision !== meta.revision ||
+          existing.mtime !== meta.mtime ||
+          existing.size !== meta.size)
       ) {
         handleModified({
           path,
-          stat: { size: meta.size, mtime: meta.mtime, ctime: meta.ctime },
+          stat: {
+            size: meta.size,
+            mtime: meta.mtime,
+            ctime: meta.ctime,
+            revision: meta.revision,
+          },
         });
       }
     }

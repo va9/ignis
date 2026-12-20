@@ -172,8 +172,8 @@ describe("mutation types", () => {
 
     await apply({ type: "rename", path: "a", toPath: "z" });
 
-    expect(entry.response.tree["z"]).toEqual({ type: "directory" });
-    expect(entry.response.tree["z/b"]).toEqual({ type: "directory" });
+    expect(entry.response.tree["z"]).toMatchObject({ type: "directory" });
+    expect(entry.response.tree["z/b"]).toMatchObject({ type: "directory" });
     expect(entry.response.tree["z/b/c.md"]).toMatchObject({ type: "file" });
     expect(
       Object.keys(entry.response.tree).some((k) => k.startsWith("a")),
@@ -237,8 +237,8 @@ describe("ancestors and stats", () => {
 
     await apply({ type: "created", path: "x/y/z.md", stat: fileStat(1, 10) });
 
-    expect(entry.response.tree["x"]).toEqual({ type: "directory" });
-    expect(entry.response.tree["x/y"]).toEqual({ type: "directory" });
+    expect(entry.response.tree["x"]).toMatchObject({ type: "directory" });
+    expect(entry.response.tree["x/y"]).toMatchObject({ type: "directory" });
     expect(entry.response.tree["x/y/z.md"]).toMatchObject({ type: "file" });
     expect(entry.dirMtimes["x"]).toBeGreaterThan(0);
     expect(entry.dirMtimes["x/y"]).toBeGreaterThan(0);

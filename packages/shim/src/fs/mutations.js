@@ -104,7 +104,9 @@ export function createMutations(metadataCache, contentCache, transport) {
     stampUpdates(removed);
 
     return send([path], request, { supersededPaths: [path] }).catch((e) => {
-      const goneOnServer = e.code === "ENOENT";
+      const goneOnServer =
+        e.code === "ENOENT" ||
+        (e.code === "ESTALE" && e.actualRevision === null);
 
       if (goneOnServer) {
         dropRetries(path);
@@ -151,13 +153,27 @@ export function createMutations(metadataCache, contentCache, transport) {
     return send([from, to], request, {
       supersededPaths: [to],
       dependentPaths: [from],
-    }).catch(async (e) => {
-      // Verify the file being renamed actually exists.
-      const sourceExists = e.code !== "ENOENT" || (await existsOnServer(from));
+    })
+      .then((result) => {
+        const current = metadataCache.get(to);
 
-      restore(sourceExists ? [...moved, ...replaced] : replaced, added);
-      throw e;
-    });
+        if (current && result?.revision) {
+          metadataCache.set(to, { ...current, revision: result.revision });
+        }
+
+        return result;
+      })
+      .catch(async (e) => {
+        // Verify the file being renamed actually exists.
+        const sourceMissing =
+          e.code === "ENOENT" ||
+          (e.code === "ESTALE" && e.actualRevision === null);
+        const sourceExists =
+          !sourceMissing || (await existsOnServer(from));
+
+        restore(sourceExists ? [...moved, ...replaced] : replaced, added);
+        throw e;
+      });
   }
 
   function appendToCaches(path, data) {

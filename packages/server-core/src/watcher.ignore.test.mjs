@@ -46,6 +46,15 @@ describe("the ignore list before configure runs", () => {
     expect(watcher.isIgnoredPath(null)).toBe(false);
     expect(watcher.isIgnoredPath(undefined)).toBe(false);
   });
+
+  it("always ignores Ignis atomic-write temporary files", () => {
+    watcher.configure({ ignoredPaths: [] });
+
+    expect(watcher.isIgnoredPath(".ignis-tmp-note.md-1-uuid")).toBe(true);
+    expect(
+      watcher.isIgnoredPath("folder/.ignis-tmp-note.md-1-uuid"),
+    ).toBe(true);
+  });
 });
 
 describe("a configured ignore list", () => {

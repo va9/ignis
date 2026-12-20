@@ -198,6 +198,40 @@ describe("client write coalescer", () => {
     await pPost;
     expect(started).toEqual(["boot", "post"]); // strictly after the boot flush
   });
+
+  it("retries a chained write against the revision confirmed by the prior write", async () => {
+    initWriteDurability(transport, enqueue);
+    transport.writeFile
+      .mockResolvedValueOnce({ mtime: 1, revision: "r1" })
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce({ mtime: 2, revision: "r2" });
+
+    await enqueueWrite("n.md", "first", "utf-8", null, {
+      expectedRevision: "r0",
+    });
+    await expect(
+      enqueueWrite("n.md", "second", "utf-8", null, {
+        expectedRevision: "r0",
+      }),
+    ).rejects.toThrow("offline");
+
+    await vi.advanceTimersByTimeAsync(1000);
+
+    expect(transport.writeFile).toHaveBeenNthCalledWith(
+      2,
+      "n.md",
+      "second",
+      "utf-8",
+      { expectedAbsent: false, expectedRevision: "r1" },
+    );
+    expect(transport.writeFile).toHaveBeenNthCalledWith(
+      3,
+      "n.md",
+      "second",
+      "utf-8",
+      { expectedRevision: "r1" },
+    );
+  });
 });
 
 describe("mutation ordering", () => {

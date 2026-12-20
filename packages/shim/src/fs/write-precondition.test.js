@@ -42,7 +42,12 @@ describe("writeFile creation precondition", () => {
 
   it("does not mark an asynchronous overwrite as expected absent", async () => {
     const { fsp, metadataCache, transport } = makeFs();
-    metadataCache.set("existing.md", { type: "file", size: 3, mtime: 1 });
+    metadataCache.set("existing.md", {
+      type: "file",
+      size: 3,
+      mtime: 1,
+      revision: "r1",
+    });
 
     await fsp.writeFile("existing.md", "new", "utf8");
 
@@ -50,6 +55,7 @@ describe("writeFile creation precondition", () => {
       "existing.md",
       "new",
       "utf8",
+      { expectedAbsent: false, expectedRevision: "r1" },
     );
   });
 

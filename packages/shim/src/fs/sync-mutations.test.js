@@ -133,7 +133,9 @@ describe("sync fs mutations", () => {
 
     await new Promise((r) => setTimeout(r, 0));
 
-    expect(deps.transport.rm).toHaveBeenCalledWith("dir", true);
+    expect(deps.transport.rm).toHaveBeenCalledWith("dir", true, {
+      expectedRevision: undefined,
+    });
     expect(deps.transport.rmdir).not.toHaveBeenCalled();
   });
 
@@ -273,6 +275,11 @@ describe("directory mutations honor path resolvers", () => {
     expect(deps.transport.copyFile).toHaveBeenCalledWith(
       "physical.md",
       "dest.md",
+      {
+        sourceRevision: undefined,
+        destRevision: undefined,
+        destExpectedAbsent: true,
+      },
     );
   });
 
@@ -322,7 +329,9 @@ describe("directory mutations honor path resolvers", () => {
 
     await new Promise((r) => setTimeout(r, 0));
 
-    expect(deps.transport.rmdir).toHaveBeenCalledWith("physical/dir");
+    expect(deps.transport.rmdir).toHaveBeenCalledWith("physical/dir", {
+      expectedRevision: undefined,
+    });
   });
 });
 

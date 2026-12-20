@@ -140,10 +140,10 @@ function recompute() {
   }
 }
 
-function emitFailure(path) {
+function emitFailure(path, error) {
   for (const fn of failureSubs) {
     try {
-      fn(path);
+      fn(path, error);
     } catch (e) {
       console.error("[shim:fs] write-durability failure subscriber threw:", e);
     }
@@ -193,10 +193,22 @@ function attempt(path, gen, schedule = serialize) {
 
     markSentOp(path, { replyHasStat: true });
 
-    const write = current.expectedAbsent
-      ? transport.writeFile(path, current.data, current.encoding, {
-          expectedAbsent: true,
-        })
+    const expectedRevision =
+      typeof current.expectedRevision === "function"
+        ? current.expectedRevision()
+        : current.expectedRevision;
+    const precondition = current.expectedAbsent
+      ? { expectedAbsent: true }
+      : expectedRevision
+        ? { expectedRevision }
+        : undefined;
+    const write = precondition
+      ? transport.writeFile(
+          path,
+          current.data,
+          current.encoding,
+          precondition,
+        )
       : transport.writeFile(path, current.data, current.encoding);
 
     return write
@@ -237,6 +249,7 @@ function attempt(path, gen, schedule = serialize) {
       }
 
       current.attempts += 1;
+      current.error = e;
 
       if (current.attempts <= MAX_ATTEMPTS && !e?.permanent) {
         scheduleRetry(path, gen);
@@ -258,7 +271,7 @@ function giveUp(path, entry) {
   } else {
     entry.status = "failed";
     recompute();
-    emitFailure(path);
+    emitFailure(path, entry.error);
   }
 }
 
@@ -325,7 +338,9 @@ export function trackWrite(path, opts) {
       current.data = data;
       current.encoding = encoding;
       current.onResult = onResult;
+      current.error = error;
       current.expectedAbsent = !!opts?.expectedAbsent;
+      current.expectedRevision = opts?.expectedRevision;
       current.status = "retrying";
       current.overThreshold = true;
       current.attempts = 1;
