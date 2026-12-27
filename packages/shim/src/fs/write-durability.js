@@ -218,7 +218,15 @@ function attempt(path, gen, schedule = serialize) {
         )
       : transport.writeFile(path, current.data, current.encoding);
 
-    return write
+    const recovered = write.catch((error) => {
+      if (!current.recoverExisting) {
+        throw error;
+      }
+
+      return current.recoverExisting(error);
+    });
+
+    return recovered
       .then((result) => {
         confirmSentOp(path, result);
 
@@ -349,6 +357,7 @@ export function trackWrite(path, opts) {
       current.expectedAbsent = !!opts?.expectedAbsent;
       current.expectedRevision = opts?.expectedRevision;
       current.operationId = opts?.operationId;
+      current.recoverExisting = opts?.recoverExisting;
       current.status = "retrying";
       current.overThreshold = true;
       current.attempts = 1;

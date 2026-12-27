@@ -233,6 +233,37 @@ describe("client write coalescer", () => {
       operationId: firstAttempt.operationId,
     });
   });
+
+  it("reconciles an expected-absent collision reached during a retry", async () => {
+    const offline = new TypeError("offline");
+    const exists = Object.assign(new Error("file exists"), {
+      code: "EEXIST",
+      permanent: true,
+    });
+    const recover = vi.fn(async () => ({
+      mtime: 5,
+      size: 7,
+      revision: "server-r1",
+    }));
+
+    initWriteCoalescer(transport, { onCreationCollision: recover });
+    initWriteDurability(transport, enqueue);
+    transport.writeFile
+      .mockRejectedValueOnce(offline)
+      .mockRejectedValueOnce(exists);
+
+    await expect(
+      enqueueWrite("new.md", "stale", "utf-8", null, {
+        expectedAbsent: true,
+      }),
+    ).rejects.toBe(offline);
+
+    await vi.advanceTimersByTimeAsync(1000);
+
+    expect(recover).toHaveBeenCalledWith("new.md", "stale", "utf-8");
+    expect(hasWriteInProgress("new.md")).toBe(false);
+    expect(listFailed()).toEqual([]);
+  });
 });
 
 describe("mutation ordering", () => {

@@ -393,7 +393,10 @@ router.post("/writeFile", async (req, res) => {
         });
 
         return {
-          response: { ok: true, ...result, buffered },
+          // Revision-checked writes commit atomically before the response. They
+          // cannot use the legacy delayed buffer because an idempotency receipt
+          // must never claim that data reached disk before it actually did.
+          response: { ok: true, ...result, buffered: false },
           event: {
             type: expectedAbsent ? "created" : "modified",
             path: rel,

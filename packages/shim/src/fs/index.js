@@ -20,15 +20,22 @@ import { wsClient } from "../ws-client.js";
 
 const metadataCache = new MetadataCache();
 const contentCache = new ContentCache();
+const fsWatch = createFsWatch(transport);
 
 contentCache.retainWhile(
   (path) => hasUnconfirmedWrite(path) || hasFailedWrite(path),
 );
 contentCache.refuseFillWhile(hasUnconfirmedWrite);
 
-const fsPromises = createFsPromises(metadataCache, contentCache, transport);
+const fsPromises = createFsPromises(metadataCache, contentCache, transport, {
+  // The rejected stale create changed no server bytes, but the active Obsidian
+  // editor still holds its empty local buffer. Announce the authoritative
+  // server copy after the caches are repaired so Obsidian reloads it.
+  onCreationCollision(path) {
+    fsWatch._dispatch("modified", path);
+  },
+});
 const fsSync = createFsSync(metadataCache, contentCache, transport);
-const fsWatch = createFsWatch(transport);
 const watcherClient = createWatcherClient(
   metadataCache,
   contentCache,

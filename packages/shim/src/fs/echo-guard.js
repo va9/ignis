@@ -66,6 +66,12 @@ export function confirmSentOp(path, reply) {
   }
 }
 
+// A rejected mutation has no watcher echo. Remove its marker so an unrelated
+// server-side change to the same path cannot be suppressed as our own.
+export function forgetSentOp(path) {
+  recentOps.delete(normalize(path));
+}
+
 export function sentOpCount() {
   return sentOps;
 }

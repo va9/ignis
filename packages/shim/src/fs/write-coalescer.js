@@ -1,6 +1,10 @@
 // Coalesces boot-window writes per path so they flush in a few round-trips instead of one per save.
 
-import { confirmSentOp, markSentOp } from "./echo-guard.js";
+import {
+  confirmSentOp,
+  forgetSentOp,
+  markSentOp,
+} from "./echo-guard.js";
 import {
   dropRetries,
   hasWriteInProgress,
@@ -17,6 +21,7 @@ const MAX_WAIT_MS = 2000; // but never hold a buffered write longer than this
 export const COALESCE_MAX_BYTES = 32 * 1024;
 
 let transport = null;
+let reconcileExisting = null;
 let listenersBound = false;
 const pending = new Map(); // path -> { data, encoding, onResult, opts, quiet, max }
 const tails = new Map(); // path -> promise of the last operation queued on that path
@@ -27,8 +32,9 @@ export function isBooting() {
   return typeof window !== "undefined" && window.__ignisBooting === true;
 }
 
-export function initWriteCoalescer(t) {
+export function initWriteCoalescer(t, { onCreationCollision } = {}) {
   transport = t;
+  reconcileExisting = onCreationCollision || null;
 
   if (
     listenersBound ||
@@ -62,7 +68,30 @@ function performWrite(path, data, encoding, onResult, opts) {
     expectedRevision,
     operationId,
   };
-  const track = trackWrite(path, { ...opts, ...precondition });
+  const recoverExisting = async (error) => {
+    if (
+      error?.code !== "EEXIST" ||
+      !precondition.expectedAbsent ||
+      !reconcileExisting
+    ) {
+      throw error;
+    }
+
+    const result = await reconcileExisting(path, data, encoding);
+
+    forgetSentOp(path);
+
+    if (result?.revision) {
+      confirmedRevisions.set(path, result.revision);
+    }
+
+    return result;
+  };
+  const track = trackWrite(path, {
+    ...opts,
+    ...precondition,
+    recoverExisting,
+  });
   const write = transport.writeFile(path, data, encoding, precondition);
 
   return write.then(
@@ -80,9 +109,21 @@ function performWrite(path, data, encoding, onResult, opts) {
 
       return result;
     },
-    (err) => {
-      track.failure(data, encoding, onResult, err);
-      throw err;
+    async (err) => {
+      try {
+        const result = await recoverExisting(err);
+
+        track.success();
+
+        if (result?.mtime && onResult) {
+          onResult(result);
+        }
+
+        return result;
+      } catch (recoveryError) {
+        track.failure(data, encoding, onResult, recoveryError);
+        throw recoveryError;
+      }
     },
   );
 }
@@ -280,4 +321,5 @@ export function _reset() {
   pending.clear();
   tails.clear();
   confirmedRevisions.clear();
+  reconcileExisting = null;
 }

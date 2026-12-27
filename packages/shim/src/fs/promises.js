@@ -27,8 +27,42 @@ import { utf8ByteLength } from "../util/utf8.js";
 import { createReadAhead } from "./read-ahead.js";
 import { isTextPath } from "./indexer-prefetch.js";
 
-export function createFsPromises(metadataCache, contentCache, transport) {
-  initWriteCoalescer(transport);
+export function createFsPromises(
+  metadataCache,
+  contentCache,
+  transport,
+  { onCreationCollision } = {},
+) {
+  initWriteCoalescer(transport, {
+    onCreationCollision: async (path, data, encoding) => {
+      const readEncoding =
+        typeof data === "string" ? encoding || "utf-8" : undefined;
+
+      // The tree may exclude ignored paths. Hydrate this path directly from
+      // the server and require a stable revision around the content read.
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const before = await transport.stat(path);
+        const content = await transport.readFile(path, readEncoding);
+        const after = await transport.stat(path);
+
+        if (before.revision !== after.revision) {
+          continue;
+        }
+
+        contentCache.set(path, content);
+        metadataCache.set(path, after);
+        onCreationCollision?.(path, after);
+        return after;
+      }
+
+      const error = new Error(
+        `ESTALE: file changed while reconciling '${path}'`,
+      );
+
+      error.code = "ESTALE";
+      throw error;
+    },
+  });
   initWriteDurability(transport, enqueue);
 
   const commitUtimes = createUtimes(metadataCache, transport);

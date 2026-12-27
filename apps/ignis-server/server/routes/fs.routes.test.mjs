@@ -123,10 +123,14 @@ const mkdir = (p) => postJson("mkdir", { path: p });
 const rename = async (oldPath, newPath, options = {}) => {
   const sourceRevision =
     options.sourceRevision ??
-    (!oldPath || oldPath.includes("..") ? "invalid" : await getRevision(oldPath));
+    (typeof oldPath !== "string" || !oldPath || oldPath.includes("..")
+      ? "invalid"
+      : await getRevision(oldPath));
   const destRevision =
     options.destRevision ??
-    (!newPath || newPath.includes("..") ? null : await getRevision(newPath));
+    (typeof newPath !== "string" || !newPath || newPath.includes("..")
+      ? null
+      : await getRevision(newPath));
 
   return postJson("rename", {
     oldPath,
@@ -141,10 +145,14 @@ const rename = async (oldPath, newPath, options = {}) => {
 const copyFile = async (src, dest, options = {}) => {
   const sourceRevision =
     options.sourceRevision ??
-    (!src || src.includes("..") ? "invalid" : await getRevision(src));
+    (typeof src !== "string" || !src || src.includes("..")
+      ? "invalid"
+      : await getRevision(src));
   const destRevision =
     options.destRevision ??
-    (!dest || dest.includes("..") ? null : await getRevision(dest));
+    (typeof dest !== "string" || !dest || dest.includes("..")
+      ? null
+      : await getRevision(dest));
 
   return postJson("copyFile", {
     src,
@@ -190,14 +198,15 @@ async function bufferWrite(p, first, second) {
   expect(writeCoalescer.getPending(abs(p))).not.toBeNull();
 }
 
-describe("writeFile reply (WRITE_COALESCE_MS > 0)", () => {
-  it("says whether the write is on disk or buffered", async () => {
+describe("revision-checked writeFile reply (WRITE_COALESCE_MS > 0)", () => {
+  it("commits each mutation before replying", async () => {
     const onDiskReply = await (await writeFile("reply.md", "v1")).json();
-    const bufferedReply = await (await writeFile("reply.md", "v2")).json();
+    const secondReply = await (await writeFile("reply.md", "v2")).json();
 
     expect(onDiskReply.buffered).toBe(false);
-    expect(onDiskReply.mtime).toBe(fs.statSync(abs("reply.md")).mtimeMs);
-    expect(bufferedReply.buffered).toBe(true);
+    expect(secondReply.buffered).toBe(false);
+    expect(secondReply.mtime).toBe(fs.statSync(abs("reply.md")).mtimeMs);
+    expect(onDisk("reply.md")).toBe("v2");
   });
 });
 
