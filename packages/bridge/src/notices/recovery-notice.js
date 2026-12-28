@@ -31,11 +31,18 @@ export function downloadText(text, fileName) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+// Obsidian hides a Notice on any click inside it. The recovery notice must stay open after
+// Copy or Download so the other actions remain reachable, so its buttons stop the click here;
+// the actions that finish the recovery close the notice themselves.
 function button(label, onClick) {
   const el = document.createElement("button");
 
   el.textContent = label;
-  el.addEventListener("click", onClick);
+  el.addEventListener("click", (event) => {
+    event?.stopPropagation?.();
+
+    return onClick(event);
+  });
 
   return el;
 }

@@ -37,8 +37,8 @@ function fakeElement(tag) {
     addEventListener(type, fn) {
       listeners.set(type, fn);
     },
-    click() {
-      return listeners.get("click")?.();
+    click(event) {
+      return listeners.get("click")?.(event);
     },
   };
 }
@@ -222,6 +222,27 @@ describe("recovery notice", () => {
     changed();
 
     expect(notices[0].hidden).toBe(true);
+  });
+
+  it("keeps the notice open after Copy and Download so the other actions stay reachable", async () => {
+    const recovery = fakeRecovery();
+    const download = vi.fn();
+    initRecoveryNotice({ recovery, download, copy: vi.fn(async () => true) });
+
+    recovery.capture({ ...entry, code: "ESTALE" });
+    const notice = notices[0];
+    const actions = buttons(notice);
+
+    for (const label of ["Copy", "Download"]) {
+      const event = { stopPropagation: vi.fn() };
+      await actions[label].click(event);
+
+      // Obsidian closes a notice when a click bubbles up to it.
+      expect(event.stopPropagation).toHaveBeenCalled();
+    }
+
+    expect(notice.hidden).toBe(false);
+    expect(download).toHaveBeenCalledTimes(1);
   });
 
   it("hides open notices on unload", () => {
