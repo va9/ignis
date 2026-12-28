@@ -118,4 +118,83 @@ async function copyHandle(source, destination) {
   }
 }
 
-module.exports = { atomicWriteFile, atomicAppendFile, atomicCopyFile };
+function syncDirectorySync(dir) {
+  let fd;
+
+  try {
+    fd = fs.openSync(dir, "r");
+    fs.fsyncSync(fd);
+  } catch (error) {
+    if (!["EINVAL", "EISDIR", "EPERM", "ENOTSUP"].includes(error.code)) {
+      throw error;
+    }
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    }
+  }
+}
+
+// Synchronous same-directory replace for small state files: write a temp file, fsync, rename, fsync the directory.
+// A crash at any point leaves either the old file or the new one, never a partial file.
+function atomicWriteFileSync(absPath, data, { mode = 0o600 } = {}) {
+  const dir = path.dirname(absPath);
+  const temp = tempPathFor(absPath);
+  const bytes = Buffer.isBuffer(data) ? data : Buffer.from(String(data), "utf-8");
+  let fd;
+
+  fs.mkdirSync(dir, { recursive: true });
+
+  try {
+    fd = fs.openSync(temp, "wx", mode);
+
+    for (let offset = 0; offset < bytes.length; ) {
+      offset += fs.writeSync(fd, bytes, offset, bytes.length - offset);
+    }
+
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = undefined;
+    fs.renameSync(temp, absPath);
+  } catch (error) {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    }
+
+    try {
+      fs.unlinkSync(temp);
+    } catch {}
+
+    throw error;
+  }
+
+  syncDirectorySync(dir);
+}
+
+// Temp files left by a crash before rename; safe to delete once no writer is running.
+function removeStaleTempFiles(absPath) {
+  const dir = path.dirname(absPath);
+  const prefix = `.ignis-tmp-${path.basename(absPath)}-`;
+  let removed = 0;
+
+  for (const name of fs.existsSync(dir) ? fs.readdirSync(dir) : []) {
+    if (name.startsWith(prefix)) {
+      fs.rmSync(path.join(dir, name), { force: true });
+      removed += 1;
+    }
+  }
+
+  return removed;
+}
+
+module.exports = {
+  atomicWriteFile,
+  atomicAppendFile,
+  atomicCopyFile,
+  atomicWriteFileSync,
+  removeStaleTempFiles,
+};

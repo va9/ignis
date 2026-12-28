@@ -9,6 +9,8 @@ const {
   atomicWriteFile,
   atomicAppendFile,
   atomicCopyFile,
+  atomicWriteFileSync,
+  removeStaleTempFiles,
 } = require("./atomic-file.js");
 
 const roots = [];
@@ -75,5 +77,44 @@ describe("atomic file mutations", () => {
     await atomicCopyFile(source, target);
 
     expect(fs.readFileSync(target)).toEqual(Buffer.from([0, 1, 2, 255]));
+  });
+});
+
+describe("synchronous state-file replacement", () => {
+  it("replaces a file with owner-only permissions and no temp file", () => {
+    const dir = tempDir();
+    const file = path.join(dir, "state.json");
+
+    fs.writeFileSync(file, "old");
+    atomicWriteFileSync(file, "new");
+
+    expect(fs.readFileSync(file, "utf-8")).toBe("new");
+    expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+    expect(fs.readdirSync(dir)).toEqual(["state.json"]);
+  });
+
+  it("keeps the original file if the rename fails", () => {
+    const dir = tempDir();
+    const file = path.join(dir, "state.json");
+
+    fs.writeFileSync(file, "old");
+    vi.spyOn(fs, "renameSync").mockImplementationOnce(() => {
+      throw Object.assign(new Error("rename failed"), { code: "EIO" });
+    });
+
+    expect(() => atomicWriteFileSync(file, "new")).toThrow("rename failed");
+    expect(fs.readFileSync(file, "utf-8")).toBe("old");
+    expect(fs.readdirSync(dir)).toEqual(["state.json"]);
+  });
+
+  it("removes only temp files left for the named file", () => {
+    const dir = tempDir();
+    const file = path.join(dir, "state.json");
+
+    fs.writeFileSync(path.join(dir, ".ignis-tmp-state.json-1-a"), "x");
+    fs.writeFileSync(path.join(dir, ".ignis-tmp-other.json-1-a"), "x");
+
+    expect(removeStaleTempFiles(file)).toBe(1);
+    expect(fs.readdirSync(dir)).toEqual([".ignis-tmp-other.json-1-a"]);
   });
 });

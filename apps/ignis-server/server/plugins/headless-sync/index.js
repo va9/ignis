@@ -89,7 +89,11 @@ module.exports = {
       const state = this._syncManager.getState(vaultId);
 
       if (state && state.status === "running") {
-        this._syncManager.stopSync(vaultId);
+        try {
+          await this._syncManager.stopSync(vaultId);
+        } catch (e) {
+          this._ctx.log(`Failed to stop sync for ${vaultId}: ${e.message}`);
+        }
       }
     }
   },

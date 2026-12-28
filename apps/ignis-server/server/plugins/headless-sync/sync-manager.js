@@ -1,7 +1,8 @@
 const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
-const { spawnOb, runCommand } = require("../../obsidian-account/ob-cli");
+const obCli = require("../../obsidian-account/ob-cli");
+const { atomicFile } = require("@ignis/server-core");
 const {
   SYNC_MODES,
   FILE_TYPES,
@@ -73,6 +74,16 @@ function waitForClose(proc, timeoutMs) {
   });
 }
 
+function stopTimeoutError(vaultId, pid) {
+  const error = new Error(
+    `Sync process ${pid} for ${vaultId} did not exit after SIGKILL`,
+  );
+
+  error.code = "ESYNCSTOPTIMEOUT";
+
+  return error;
+}
+
 function removeSyncLock(vaultPath) {
   fs.rmSync(path.join(vaultPath, ".obsidian", ".sync.lock"), {
     recursive: true,
@@ -95,49 +106,107 @@ class SyncManager {
     this.states = new Map();
     this.stateFile = path.join(ctx.dataDir, "sync-states.json");
     this.idleRestartMs = ctx.config.headlessSyncIdleRestartMs || 0;
+    // vaultId -> tail promise; start, stop, restart, configure, setup and unlink run one at a time per vault.
+    this._lifecycle = new Map();
+    this._shuttingDown = false;
+  }
+
+  // Run fn after every earlier lifecycle operation on the vault has finished.
+  _serialize(vaultId, fn) {
+    const prev = this._lifecycle.get(vaultId) || Promise.resolve();
+    const run = prev.then(() => fn());
+    const tail = run.catch(() => {});
+
+    this._lifecycle.set(vaultId, tail);
+    tail.then(() => {
+      if (this._lifecycle.get(vaultId) === tail) {
+        this._lifecycle.delete(vaultId);
+      }
+    });
+
+    return run;
+  }
+
+  _refuseDuringShutdown() {
+    if (this._shuttingDown) {
+      const error = new Error("Sync manager is shutting down");
+
+      error.code = "ESHUTDOWN";
+      throw error;
+    }
   }
 
   loadStates(vaults) {
+    // Temp files from a crash before the atomic rename hold no committed state.
     try {
-      const saved = JSON.parse(fs.readFileSync(this.stateFile, "utf-8"));
+      atomicFile.removeStaleTempFiles(this.stateFile);
+    } catch (e) {
+      this.ctx.log(`Could not clean sync state temp files: ${e.message}`);
+    }
 
-      for (const entry of saved) {
-        const vaultPath = vaults[entry.vaultId];
+    let raw;
 
-        if (!vaultPath) {
-          this.ctx.log(`Skipping state for missing vault: ${entry.vaultId}`);
-          continue;
-        }
-
-        const savedConfig = entry.config || {};
-
-        this.states.set(entry.vaultId, {
-          vaultId: entry.vaultId,
-          vaultPath,
-          remoteVault: entry.remoteVault,
-          remoteVaultName: entry.remoteVaultName || null,
-          status: "stopped",
-          pid: null,
-          lastActivity: new Date().toISOString(),
-          error: null,
-          config: {
-            mode: savedConfig.mode || "bidirectional",
-            deviceName: savedConfig.deviceName || "ignis-headless",
-            fileTypes: savedConfig.fileTypes || [...FILE_TYPE_KEYS],
-            configs: savedConfig.configs || [...CONFIG_CATEGORY_KEYS],
-            excludedFolders: savedConfig.excludedFolders || [],
-          },
-          autoStart: entry.autoStart || false,
-          logs: [],
-          _process: null,
-          _needsConfigApply: !savedConfig.fileTypes,
-        });
-      }
-
-      this.ctx.log(`Loaded ${saved.length} sync configurations`);
+    try {
+      raw = fs.readFileSync(this.stateFile, "utf-8");
     } catch {
       this.ctx.log("No previous sync states found");
+      return;
     }
+
+    let saved;
+
+    try {
+      saved = JSON.parse(raw);
+
+      if (!Array.isArray(saved)) {
+        throw new Error("sync state is not an array");
+      }
+    } catch (e) {
+      // Keep the unreadable file for inspection instead of overwriting it on the next save.
+      const aside = `${this.stateFile}.corrupt-${Date.now()}`;
+
+      try {
+        fs.renameSync(this.stateFile, aside);
+      } catch {}
+
+      this.ctx.log(`Unreadable sync state moved aside (${e.message})`);
+      return;
+    }
+
+    for (const entry of saved) {
+      const vaultPath = vaults[entry.vaultId];
+
+      if (!vaultPath) {
+        this.ctx.log(`Skipping state for missing vault: ${entry.vaultId}`);
+        continue;
+      }
+
+      const savedConfig = entry.config || {};
+
+      this.states.set(entry.vaultId, {
+        vaultId: entry.vaultId,
+        vaultPath,
+        remoteVault: entry.remoteVault,
+        remoteVaultName: entry.remoteVaultName || null,
+        status: "stopped",
+        pid: null,
+        lastActivity: new Date().toISOString(),
+        error: null,
+        config: {
+          mode: savedConfig.mode || "bidirectional",
+          deviceName: savedConfig.deviceName || "ignis-headless",
+          fileTypes: savedConfig.fileTypes || [...FILE_TYPE_KEYS],
+          configs: savedConfig.configs || [...CONFIG_CATEGORY_KEYS],
+          excludedFolders: savedConfig.excludedFolders || [],
+        },
+        autoStart: entry.autoStart || false,
+        logs: [],
+        _process: null,
+        _needsConfigApply: !savedConfig.fileTypes,
+      });
+    }
+
+    this.ctx.log(`Loaded ${saved.length} sync configurations`);
   }
 
   saveStates() {
@@ -154,7 +223,10 @@ class SyncManager {
       });
     }
 
-    fs.writeFileSync(this.stateFile, JSON.stringify(data, null, 2), "utf-8");
+    atomicFile.atomicWriteFileSync(
+      this.stateFile,
+      JSON.stringify(data, null, 2),
+    );
   }
 
   async createRemoteVault(name, options = {}) {
@@ -169,19 +241,33 @@ class SyncManager {
     }
 
     // pass password with stdin
-    await runCommand(args, {
+    await obCli.runCommand(args, {
       input: options.password ? `${options.password}\n` : "",
     });
   }
 
-  async setupSync(vaultId, vaultPath, remoteVault, options = {}) {
+  setupSync(vaultId, vaultPath, remoteVault, options = {}) {
+    return this._serialize(vaultId, () =>
+      this._setupSync(vaultId, vaultPath, remoteVault, options),
+    );
+  }
+
+  async _setupSync(vaultId, vaultPath, remoteVault, options = {}) {
+    this._refuseDuringShutdown();
+
+    const existing = this.states.get(vaultId);
+
+    if (existing?._process) {
+      await this.stopProcess(existing);
+    }
+
     const args = ["sync-setup", "--vault", remoteVault, "--path", "."];
 
     if (options.deviceName) {
       args.push("--device-name", options.deviceName);
     }
 
-    await runCommand(args, {
+    await obCli.runCommand(args, {
       cwd: vaultPath,
       input: options.vaultPassword ? `${options.vaultPassword}\n` : "",
     });
@@ -230,7 +316,7 @@ class SyncManager {
       throw new Error(`No sync configuration for vault: ${vaultId}`);
     }
 
-    await runCommand(
+    await obCli.runCommand(
       [
         "sync-config",
         "--path",
@@ -273,7 +359,11 @@ class SyncManager {
     }
   }
 
-  async configureSync(vaultId, config) {
+  configureSync(vaultId, config) {
+    return this._serialize(vaultId, () => this._configureSync(vaultId, config));
+  }
+
+  async _configureSync(vaultId, config) {
     const state = this.states.get(vaultId);
 
     if (!state) {
@@ -314,12 +404,20 @@ class SyncManager {
     return { state: this.getState(vaultId), restarted };
   }
 
-  async startSync(vaultId) {
+  startSync(vaultId) {
+    return this._serialize(vaultId, () => this._startSync(vaultId));
+  }
+
+  async _startSync(vaultId) {
+    this._refuseDuringShutdown();
+
     const state = this.states.get(vaultId);
 
     if (!state) {
       throw new Error(`No sync configuration for vault: ${vaultId}`);
     }
+
+    this._assertExited(state);
 
     if (state.status === "running") {
       this.ctx.log(`Taking over sync for ${vaultId} (pid: ${state.pid})`);
@@ -338,7 +436,7 @@ class SyncManager {
 
   spawnProcess(state) {
     const vaultId = state.vaultId;
-    const proc = spawnOb(["sync", "--continuous"], { cwd: state.vaultPath });
+    const proc = obCli.spawnOb(["sync", "--continuous"], { cwd: state.vaultPath });
 
     state.status = "running";
     state.pid = proc.pid;
@@ -424,6 +522,14 @@ class SyncManager {
     });
   }
 
+  // A process that survived SIGKILL still owns the vault; refuse to start a second one.
+  _assertExited(state) {
+    if (state._exiting) {
+      throw stopTimeoutError(state.vaultId, state._exiting.pid);
+    }
+  }
+
+  // Resolves only after the process has closed and its sync lock is gone.
   async stopProcess(state) {
     this.clearIdleRestartTimer(state);
 
@@ -432,6 +538,7 @@ class SyncManager {
     state._process = null;
 
     if (!proc) {
+      this._assertExited(state);
       return;
     }
 
@@ -442,13 +549,31 @@ class SyncManager {
     if (!(await closed)) {
       closed = waitForClose(proc, PROCESS_EXIT_WAIT_MS);
       killProcess(proc, "SIGKILL");
-      await closed;
+
+      if (!(await closed)) {
+        // Keep the lock and remember the process until it really closes.
+        state._exiting = proc;
+        proc.once("close", () => {
+          if (state._exiting === proc) {
+            state._exiting = null;
+            removeSyncLock(state.vaultPath);
+          }
+        });
+        state.status = "error";
+        state.error = `Process ${proc.pid} did not exit`;
+        this.addLog(state, state.error);
+        throw stopTimeoutError(state.vaultId, proc.pid);
+      }
     }
 
     removeSyncLock(state.vaultPath);
   }
 
   stopSync(vaultId) {
+    return this._serialize(vaultId, () => this._stopSync(vaultId));
+  }
+
+  async _stopSync(vaultId) {
     const state = this.states.get(vaultId);
 
     if (!state) {
@@ -459,7 +584,11 @@ class SyncManager {
       state._userStopped = true;
     }
 
-    this.stopProcess(state);
+    // Persist autoStart=false before waiting, so a crash during the stop does not restart sync on boot.
+    state.autoStart = false;
+    this.saveStates();
+
+    await this.stopProcess(state);
 
     state.status = "stopped";
     state.pid = null;
@@ -474,7 +603,11 @@ class SyncManager {
     return this.getState(vaultId);
   }
 
-  async unlinkVault(vaultId) {
+  unlinkVault(vaultId) {
+    return this._serialize(vaultId, () => this._unlinkVault(vaultId));
+  }
+
+  async _unlinkVault(vaultId) {
     const state = this.states.get(vaultId);
 
     if (!state) {
@@ -490,7 +623,7 @@ class SyncManager {
 
     // Tell ob to disconnect from the remote vault and clear its stored config
     try {
-      await runCommand(["sync-unlink", "--path", state.vaultPath]);
+      await obCli.runCommand(["sync-unlink", "--path", state.vaultPath]);
       this.ctx.log(`ob sync-unlink completed for ${vaultId}`);
     } catch (e) {
       this.ctx.log(`ob sync-unlink failed for ${vaultId}: ${e.message}`);
@@ -562,14 +695,27 @@ class SyncManager {
       Math.floor(this.idleRestartMs / IDLE_CHECK_DIVISOR),
     );
 
-    const timer = setInterval(async () => {
-      if (!state._process) {
+    const timer = setInterval(() => {
+      const proc = state._process;
+
+      if (!proc || state._idleRestarting) {
         return;
       }
 
       const idleMs = Date.now() - Date.parse(state.lastActivity);
 
-      if (idleMs >= this.idleRestartMs) {
+      if (idleMs < this.idleRestartMs) {
+        return;
+      }
+
+      state._idleRestarting = true;
+
+      this._serialize(state.vaultId, async () => {
+        // A stop, restart or unlink queued ahead of us already replaced this process.
+        if (state._process !== proc || this._shuttingDown) {
+          return;
+        }
+
         this.ctx.log(
           `Restarting idle sync for ${state.vaultId} (pid: ${state.pid})`,
         );
@@ -581,7 +727,14 @@ class SyncManager {
         await this.stopProcess(state);
         this.spawnProcess(state);
         this.broadcaster.broadcastStatus(this.getState(state.vaultId));
-      }
+      })
+        .catch((e) => {
+          this.ctx.log(`Idle restart failed for ${state.vaultId}: ${e.message}`);
+          this.broadcaster.broadcastStatus(this.getState(state.vaultId));
+        })
+        .finally(() => {
+          state._idleRestarting = false;
+        });
     }, period);
 
     if (timer.unref) {
@@ -599,50 +752,52 @@ class SyncManager {
   }
 
   autoStartAll() {
-    let started = 0;
+    const starts = [];
 
     for (const [vaultId, state] of this.states) {
       if (state.autoStart && state.status === "stopped") {
-        this.startSync(vaultId).catch((e) => {
-          this.ctx.log(`Auto-start failed for ${vaultId}: ${e.message}`);
-        });
-        started++;
+        starts.push(
+          this.startSync(vaultId).catch((e) => {
+            this.ctx.log(`Auto-start failed for ${vaultId}: ${e.message}`);
+          }),
+        );
       }
     }
 
-    if (started > 0) {
-      this.ctx.log(`Auto-started sync for ${started} vault(s)`);
+    if (starts.length > 0) {
+      this.ctx.log(`Auto-started sync for ${starts.length} vault(s)`);
     }
+
+    return Promise.all(starts);
   }
 
+  // Waits for queued lifecycle work, then for every process to exit and its lock to be removed.
+  // autoStart is kept, so vaults that were running start again on the next boot.
   async shutdown() {
     this.ctx.log("Shutting down sync manager...");
+    this._shuttingDown = true;
 
-    const waitPromises = [];
+    await Promise.all(Array.from(this._lifecycle.values()));
+
+    const stops = [];
 
     for (const [vaultId, state] of this.states) {
       this.clearIdleRestartTimer(state);
 
-      if (state._process) {
-        this.ctx.log(`Stopping sync for ${vaultId}...`);
-        state._userStopped = true;
-
-        const proc = state._process;
-
-        waitPromises.push(waitForClose(proc, PROCESS_EXIT_WAIT_MS));
-
-        try {
-          killProcess(proc, "SIGTERM");
-        } catch (e) {
-          this.ctx.log(`Error stopping sync for ${vaultId}: ${e.message}`);
-        }
+      if (!state._process) {
+        continue;
       }
+
+      this.ctx.log(`Stopping sync for ${vaultId}...`);
+      state._userStopped = true;
+      stops.push(
+        this.stopProcess(state).catch((e) => {
+          this.ctx.log(`Error stopping sync for ${vaultId}: ${e.message}`);
+        }),
+      );
     }
 
-    if (waitPromises.length > 0) {
-      await Promise.all(waitPromises);
-    }
-
+    await Promise.all(stops);
     this.saveStates();
   }
 }

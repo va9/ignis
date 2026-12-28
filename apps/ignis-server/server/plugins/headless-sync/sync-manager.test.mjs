@@ -10,6 +10,7 @@ import {
 } from "vitest";
 import { createRequire } from "node:module";
 import { EventEmitter } from "node:events";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -94,7 +95,7 @@ async function startedManager(idleRestartMs) {
   const created = createManager(idleRestartMs);
 
   await created.manager.setupSync("v1", path.join(dataDir, "v1"), "remote1");
-  created.manager.startSync("v1");
+  await created.manager.startSync("v1");
 
   return { ...created, proc: spawned.at(-1) };
 }
@@ -134,7 +135,7 @@ describe("stopSync", () => {
 
     broadcaster.broadcastStatus.mockClear();
 
-    const state = manager.stopSync("v1");
+    const state = await manager.stopSync("v1");
 
     expect(state.status).toBe("stopped");
     expect(state.error).toBe(null);
@@ -142,10 +143,10 @@ describe("stopSync", () => {
     expect(broadcaster.broadcastStatus).toHaveBeenCalledTimes(1);
   });
 
-  it("throws for a vault with no sync configuration", () => {
+  it("throws for a vault with no sync configuration", async () => {
     const { manager } = createManager();
 
-    expect(() => manager.stopSync("missing")).toThrow(/No active sync/);
+    await expect(manager.stopSync("missing")).rejects.toThrow(/No active sync/);
   });
 });
 
@@ -298,11 +299,11 @@ describe("idle restart", () => {
     const { manager, proc } = await startedManager(THRESHOLD_MS);
 
     proc.stdout.emit("data", Buffer.from("Synced 1 file\n"));
-    manager.stopSync("v1");
+    await manager.stopSync("v1");
 
     await vi.advanceTimersByTimeAsync(THRESHOLD_MS * 5);
 
-    manager.startSync("v1");
+    await manager.startSync("v1");
 
     const restarted = spawned.at(-1);
 
@@ -657,9 +658,270 @@ describe("configuring a vault linked without one", () => {
       ),
     ).toBe(true);
 
-    manager.autoStartAll();
+    await manager.autoStartAll();
 
     expect(spawned).toHaveLength(1);
     expect(manager.getState("v1").status).toBe("running");
+  });
+});
+
+describe("lifecycle serialization", () => {
+  // A process that takes a while to exit after SIGTERM, like the real ob CLI.
+  function slowExit(proc, live, delayMs = 20) {
+    live.add(proc);
+    proc.kill = () => {
+      proc.killed = true;
+      setTimeout(() => {
+        live.delete(proc);
+        proc.emit("close", null);
+      }, delayMs);
+    };
+  }
+
+  it("stopSync resolves only after the process closed and the lock is gone", async () => {
+    const { manager, proc } = await startedManager();
+    const state = manager.states.get("v1");
+    const lock = path.join(state.vaultPath, ".obsidian", ".sync.lock");
+    const live = new Set();
+    let closed = false;
+
+    fs.mkdirSync(lock, { recursive: true });
+    slowExit(proc, live);
+    proc.once("close", () => {
+      closed = true;
+    });
+
+    const stopped = await manager.stopSync("v1");
+
+    expect(closed).toBe(true);
+    expect(live.size).toBe(0);
+    expect(fs.existsSync(lock)).toBe(false);
+    expect(stopped.status).toBe("stopped");
+  });
+
+  it("rapid stop -> start never runs two processes at once", async () => {
+    const { manager, proc } = await startedManager();
+    const live = new Set();
+    let maxLive = 0;
+    const realSpawn = obCli.spawnOb;
+
+    slowExit(proc, live);
+    obCli.spawnOb = (...args) => {
+      const next = realSpawn(...args);
+
+      slowExit(next, live);
+      maxLive = Math.max(maxLive, live.size);
+
+      return next;
+    };
+
+    try {
+      const ops = [];
+
+      for (let i = 0; i < 10; i++) {
+        ops.push(manager.stopSync("v1"));
+        ops.push(manager.startSync("v1"));
+      }
+
+      await Promise.all(ops);
+    } finally {
+      obCli.spawnOb = realSpawn;
+    }
+
+    expect(maxLive).toBe(1);
+    expect(live.size).toBe(1);
+    expect(manager.getState("v1").status).toBe("running");
+    expect(manager.getState("v1").pid).toBe(spawned.at(-1).pid);
+  });
+
+  it("runs lifecycle calls in the order they were made", async () => {
+    const { manager } = await startedManager();
+    const order = [];
+
+    await Promise.all([
+      manager.stopSync("v1").then(() => order.push("stop")),
+      manager.startSync("v1").then(() => order.push("start")),
+      manager.stopSync("v1").then(() => order.push("stop")),
+    ]);
+
+    expect(order).toEqual(["stop", "start", "stop"]);
+    expect(manager.getState("v1").status).toBe("stopped");
+    expect(readStates()[0].autoStart).toBe(false);
+  });
+
+  it("refuses to start while a process survives SIGKILL", async () => {
+    vi.useFakeTimers();
+
+    try {
+      const { manager, proc } = await startedManager();
+
+      proc.kill = () => {};
+
+      const stopping = manager.stopSync("v1");
+      const rejected = expect(stopping).rejects.toMatchObject({
+        code: "ESYNCSTOPTIMEOUT",
+      });
+
+      await vi.advanceTimersByTimeAsync(10000);
+      await rejected;
+
+      const before = spawned.length;
+
+      await expect(manager.startSync("v1")).rejects.toMatchObject({
+        code: "ESYNCSTOPTIMEOUT",
+      });
+      expect(spawned).toHaveLength(before);
+
+      proc.emit("close", null);
+
+      await manager.startSync("v1");
+      expect(spawned).toHaveLength(before + 1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("shutdown waits for queued work and every process to exit", async () => {
+    const { manager, proc } = await startedManager();
+    const live = new Set();
+
+    slowExit(proc, live);
+
+    const restart = manager.startSync("v1");
+
+    await manager.shutdown();
+    await restart.catch(() => {});
+
+    for (const p of spawned) {
+      expect(p.killed).toBe(true);
+    }
+
+    await expect(manager.startSync("v1")).rejects.toMatchObject({
+      code: "ESHUTDOWN",
+    });
+    expect(readStates()[0].autoStart).toBe(true);
+  });
+});
+
+describe("sync state persistence", () => {
+  const SYNC_MANAGER_MODULE = require.resolve("./sync-manager.js");
+
+  // Saves a new state in a child process and SIGKILLs it at the chosen point of the write.
+  function crashDuringSave(phase) {
+    const script = `
+      const fs = require("fs");
+      const { SyncManager } = require(${JSON.stringify(SYNC_MANAGER_MODULE)});
+      const spec = JSON.parse(process.env.CRASH_SPEC);
+      const manager = new SyncManager(
+        { dataDir: spec.dataDir, log: () => {}, config: {} },
+        { broadcastLog() {}, broadcastStatus() {} },
+      );
+
+      manager.loadStates({ v1: spec.vaultPath });
+      manager.states.get("v1").remoteVaultName = "x".repeat(200000);
+
+      const realWrite = fs.writeSync;
+      const realRename = fs.renameSync;
+
+      if (spec.phase === "mid-write") {
+        fs.writeSync = (fd, buf, off, len) => {
+          realWrite(fd, buf, off, Math.floor(len / 2));
+          process.kill(process.pid, "SIGKILL");
+        };
+      } else {
+        fs.renameSync = () => process.kill(process.pid, "SIGKILL");
+      }
+
+      manager.saveStates();
+      void realRename;
+    `;
+    const result = spawnSync(process.execPath, ["-e", script], {
+      env: {
+        ...process.env,
+        CRASH_SPEC: JSON.stringify({
+          dataDir,
+          vaultPath: path.join(dataDir, "v1"),
+          phase,
+        }),
+      },
+      encoding: "utf-8",
+      timeout: 20000,
+    });
+
+    expect(result.signal).toBe("SIGKILL");
+  }
+
+  function tempFiles() {
+    return fs
+      .readdirSync(dataDir)
+      .filter((name) => name.startsWith(".ignis-tmp-sync-states.json-"));
+  }
+
+  const SAVED = [
+    {
+      vaultId: "v1",
+      remoteVault: "remote1",
+      remoteVaultName: "Remote One",
+      config: {
+        mode: "bidirectional",
+        deviceName: "ignis-headless",
+        fileTypes: ["image"],
+        configs: ["app"],
+        excludedFolders: [],
+      },
+      autoStart: true,
+    },
+  ];
+
+  for (const phase of ["mid-write", "before-rename"]) {
+    it(`keeps the previous state file after a crash ${phase}`, () => {
+      writeStates(SAVED);
+      const before = fs.readFileSync(stateFile(), "utf-8");
+
+      crashDuringSave(phase);
+
+      expect(fs.readFileSync(stateFile(), "utf-8")).toBe(before);
+      expect(tempFiles().length).toBeGreaterThan(0);
+
+      const { manager } = createManager();
+
+      manager.loadStates({ v1: path.join(dataDir, "v1") });
+
+      expect(manager.getState("v1")).toMatchObject({
+        remoteVaultName: "Remote One",
+        autoStart: true,
+      });
+      expect(tempFiles()).toEqual([]);
+    });
+  }
+
+  it("moves an unreadable state file aside instead of overwriting it", () => {
+    fs.writeFileSync(stateFile(), '[{"vaultId": "v1", "remo', "utf-8");
+
+    const { manager, logged } = createManager();
+
+    manager.loadStates({ v1: path.join(dataDir, "v1") });
+
+    expect(manager.getState("v1")).toBe(null);
+    expect(fs.existsSync(stateFile())).toBe(false);
+    expect(
+      fs.readdirSync(dataDir).some((n) => n.startsWith("sync-states.json.corrupt-")),
+    ).toBe(true);
+    expect(logged.some((l) => l.includes("Unreadable sync state"))).toBe(true);
+
+    for (const name of fs.readdirSync(dataDir)) {
+      if (name.startsWith("sync-states.json.corrupt-")) {
+        fs.rmSync(path.join(dataDir, name));
+      }
+    }
+  });
+
+  it("writes the state file with owner-only permissions", async () => {
+    const { manager } = createManager();
+
+    await manager.setupSync("v1", path.join(dataDir, "v1"), "remote1");
+
+    expect(fs.statSync(stateFile()).mode & 0o777).toBe(0o600);
+    expect(tempFiles()).toEqual([]);
   });
 });

@@ -186,7 +186,7 @@ function mountRoutes(router, plugin) {
     }
   });
 
-  router.post("/stop", (req, res) => {
+  router.post("/stop", async (req, res) => {
     const ctx = plugin.getCtx();
     const syncManager = plugin.getSyncManager();
     const { vaultId } = req.body;
@@ -196,7 +196,7 @@ function mountRoutes(router, plugin) {
     }
 
     try {
-      const state = syncManager.stopSync(vaultId);
+      const state = await syncManager.stopSync(vaultId);
       res.json({ success: true, state });
     } catch (e) {
       ctx.log(`Failed to stop sync: ${e.message}`);
