@@ -185,6 +185,9 @@ export function createWatcherClient(
   wsClient.subscribe("deleted", fromSocket(handleDeleted));
 
   let treeEtag = null;
+  // True while the last reconcile was partial; the held etag must not be replaced by an
+  // announcement, or the missing deletes would never be fetched.
+  let treeIncomplete = false;
 
   function setTreeEtag(etag) {
     treeEtag = etag;
@@ -280,8 +283,12 @@ export function createWatcherClient(
       markedSince(sentOpsBefore),
     );
 
-    // Only update etag on complete reconcile.
-    if (!skippedEntry) {
+    // Only update etag on complete reconcile. A reconcile that skipped its delete pass is
+    // incomplete too: adopting the etag would make every later resync a 304, so a path deleted
+    // or renamed away while this browser was offline would stay in the cache for good.
+    treeIncomplete = skippedEntry || !cacheUnchanged;
+
+    if (!treeIncomplete) {
       treeEtag = result.etag;
       followUpResyncs = 0;
       return;
@@ -313,6 +320,11 @@ export function createWatcherClient(
   const metadataChannel = wsClient.channel(METADATA_CHANNEL);
 
   metadataChannel.subscribe("revision", (msg) => {
+    if (treeIncomplete) {
+      scheduleResync();
+      return;
+    }
+
     treeEtag = msg.etag;
   });
 

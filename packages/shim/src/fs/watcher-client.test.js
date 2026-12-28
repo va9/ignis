@@ -480,6 +480,122 @@ describe("watcher-client resync delete guard", () => {
   });
 });
 
+describe("watcher-client resync after a skipped delete pass", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    forgetSentOps();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const metadataHandlerOf = (d, type) =>
+    d.metadataChannel.subscribe.mock.calls.find((c) => c[0] === type)[1];
+
+  // The first fetch stalls until the browser sends an op (a stale tab saving as it wakes);
+  // the next fetches answer at once with the same tree.
+  function firstFetchRacesAWrite(d, tree) {
+    let unblock;
+    const blocked = new Promise((r) => (unblock = r));
+
+    d.transport.fetchTree
+      .mockImplementationOnce(() =>
+        blocked.then(() => ({ tree, etag: '"after-offline"' })),
+      )
+      .mockImplementation((etag) =>
+        Promise.resolve(
+          etag === '"after-offline"'
+            ? { notModified: true, etag }
+            : { tree, etag: '"after-offline"' },
+        ),
+      );
+
+    return async () => {
+      d.wsClient.onOpen.mock.calls[0][0]();
+      await vi.advanceTimersByTimeAsync(RESYNC_DEBOUNCE_MS);
+
+      markSentOp("woken-tab-save.md");
+      unblock();
+      await vi.advanceTimersByTimeAsync(0);
+    };
+  }
+
+  it("does not adopt the tree revision when the delete pass was skipped", async () => {
+    const d = makeDeps();
+
+    // The woken tab's save targets a path the server tree no longer lists, so no tree entry
+    // is skipped; only the delete pass is.
+    d.store.set("deleted-offline.md", { type: "file", size: 1, mtime: 1 });
+    d.store.set("kept.md", { type: "file", size: 1, mtime: 1 });
+
+    await firstFetchRacesAWrite(d, {
+      "kept.md": { type: "file", size: 1, mtime: 1, ctime: 1 },
+    })();
+
+    expect(d.store.has("deleted-offline.md")).toBe(true);
+
+    // The follow-up resync must fetch the full tree, not revalidate the adopted etag.
+    await vi.advanceTimersByTimeAsync(RESYNC_DEBOUNCE_MS);
+
+    expect(d.transport.fetchTree).toHaveBeenNthCalledWith(2, null);
+    expect(d.store.has("deleted-offline.md")).toBe(false);
+    expect(d.fsWatch._dispatch).toHaveBeenCalledWith(
+      "deleted",
+      "deleted-offline.md",
+    );
+
+    // Complete now: the next resync revalidates the adopted revision.
+    d.wsClient.onOpen.mock.calls[0][0]();
+    await vi.advanceTimersByTimeAsync(RESYNC_DEBOUNCE_MS);
+
+    expect(d.transport.fetchTree).toHaveBeenLastCalledWith('"after-offline"');
+  });
+
+  it("removes a file renamed away while offline once the browser stops writing", async () => {
+    const d = makeDeps();
+
+    d.store.set("rename-me.md", { type: "file", size: 1, mtime: 1 });
+
+    await firstFetchRacesAWrite(d, {
+      "renamed.md": { type: "file", size: 1, mtime: 1, ctime: 1 },
+    })();
+
+    expect(d.store.has("renamed.md")).toBe(true);
+    expect(d.store.has("rename-me.md")).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(RESYNC_DEBOUNCE_MS);
+
+    expect(d.store.has("rename-me.md")).toBe(false);
+  });
+
+  it("resyncs on a revision announcement instead of adopting it while incomplete", async () => {
+    const d = makeDeps();
+
+    d.store.set("deleted-offline.md", { type: "file", size: 1, mtime: 1 });
+
+    // Follow-ups keep racing writes until they run out.
+    d.transport.fetchTree.mockImplementation(async () => {
+      markSentOp("busy.md");
+      return { tree: {}, etag: '"busy"' };
+    });
+
+    d.wsClient.onOpen.mock.calls[0][0]();
+    for (let i = 0; i < 5; i++) {
+      await vi.advanceTimersByTimeAsync(RESYNC_DEBOUNCE_MS);
+    }
+
+    expect(d.store.has("deleted-offline.md")).toBe(true);
+
+    d.transport.fetchTree.mockResolvedValue({ tree: {}, etag: '"quiet"' });
+    metadataHandlerOf(d, "revision")({ etag: '"quiet"' });
+    await vi.advanceTimersByTimeAsync(RESYNC_DEBOUNCE_MS);
+
+    expect(d.transport.fetchTree).toHaveBeenLastCalledWith(null);
+    expect(d.store.has("deleted-offline.md")).toBe(false);
+  });
+});
+
 describe("watcher-client directory deletes", () => {
   const seeded = () => {
     const cache = new MetadataCache();
