@@ -28,7 +28,25 @@ const {
 const obCli = require("./obsidian-account/ob-cli");
 const { broker, allowedBinaries } = require("./exec/broker");
 const pluginRoutes = require("./routes/plugins");
+const { recoverJournal, setRecoveryPromise } = require("./idempotency");
 const { flushAll } = writeCoalescer;
+
+// Finalize or abort mutations a crash interrupted. Mutation routes wait for this pass.
+setRecoveryPromise(
+  recoverJournal({
+    dataRoot: config.dataRoot,
+    getVaultPath: config.getVaultPath,
+  }).then(
+    (stats) => {
+      if (stats.prepared > 0 || stats.corrupt > 0) {
+        console.warn(
+          `[journal] Recovered ${stats.prepared} interrupted mutation(s): ${stats.finalized} finalized, ${stats.aborted} aborted; ${stats.corrupt} corrupt record(s) skipped`,
+        );
+      }
+    },
+    (e) => console.error("[journal] Recovery pass failed:", e.message),
+  ),
+);
 
 writeCoalescer.configure({ writeCoalesceMs: settings.get("writeCoalesceMs") });
 watcher.configure({ ignoredPaths: settings.resolveIgnoreLines() });

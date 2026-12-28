@@ -25,6 +25,7 @@ const {
 } = writeCoalescer;
 const bootstrapCache = require("../cache");
 const { runIdempotentMutation } = require("../idempotency");
+const { digestBytes } = require("../mutation-recovery");
 
 const router = createRouter();
 const mutationTails = new Map();
@@ -75,17 +76,33 @@ function operationId(req) {
   return req.body?.operationId || req.query?.operationId;
 }
 
-function runMutation(req, operation, input, mutate) {
+// intent feeds the write-ahead journal: the paths the mutation touches and the preconditions
+// recovery needs to decide, after a crash, whether the mutation landed.
+function runMutation(req, operation, input, intent, mutate) {
   return serializeMutation(req._vaultId, () =>
     runIdempotentMutation({
       dataRoot: config.dataRoot,
       vaultId: req._vaultId,
+      vaultRoot: config.getVaultPath(req._vaultId),
       operationId: operationId(req),
       operation,
       input,
+      intent,
       mutate,
     }),
   );
+}
+
+function sendMutationResult(req, res, outcome) {
+  if (outcome.acknowledge) {
+    res.once("finish", outcome.acknowledge);
+  }
+
+  res.json(outcome.response);
+
+  if (!outcome.replayed) {
+    applyToTree(req, outcome.event);
+  }
 }
 
 function sendMutationError(res, error) {
@@ -378,6 +395,13 @@ router.post("/writeFile", async (req, res) => {
         expectedAbsent,
         expectedRevision: req.body.expectedRevision || null,
       },
+      {
+        paths: [rel],
+        path: rel,
+        expectedAbsent,
+        expectedRevision: req.body.expectedRevision || null,
+        ...digestBytes(data, encoding),
+      },
       async () => {
         const result = await supersedePending(resolved, async () => {
         if (expectedAbsent) {
@@ -406,11 +430,7 @@ router.post("/writeFile", async (req, res) => {
       },
     );
 
-    res.json(outcome.response);
-
-    if (!outcome.replayed) {
-      applyToTree(req, outcome.event);
-    }
+    sendMutationResult(req, res, outcome);
   } catch (e) {
     sendMutationError(res, e);
   }
@@ -445,6 +465,12 @@ router.post("/appendFile", async (req, res) => {
         base64: req.body.base64 === true,
         expectedRevision: req.body.expectedRevision || null,
       },
+      {
+        paths: [rel],
+        path: rel,
+        expectedRevision: req.body.expectedRevision || null,
+        ...digestBytes(data, req.body.base64 ? "binary" : "utf-8"),
+      },
       async () => {
         await assertRevision(resolved, req.body.expectedRevision);
         await flushPending(resolved);
@@ -464,11 +490,7 @@ router.post("/appendFile", async (req, res) => {
       },
     );
 
-    res.json(outcome.response);
-
-    if (!outcome.replayed) {
-      applyToTree(req, outcome.event);
-    }
+    sendMutationResult(req, res, outcome);
   } catch (e) {
     sendMutationError(res, e);
   }
@@ -488,6 +510,7 @@ router.post("/mkdir", async (req, res) => {
       req,
       "mkdir",
       { path: rel, recursive: req.body.recursive === true },
+      { paths: [rel], path: rel },
       async () => {
         const result = await supersedePending(resolved, async () => {
         await fs.promises.mkdir(resolved, { recursive: !!req.body.recursive });
@@ -506,11 +529,7 @@ router.post("/mkdir", async (req, res) => {
       },
     );
 
-    res.json(outcome.response);
-
-    if (!outcome.replayed) {
-      applyToTree(req, outcome.event);
-    }
+    sendMutationResult(req, res, outcome);
   } catch (e) {
     res.status(500).json(sanitizeError(e));
   }
@@ -559,6 +578,14 @@ router.post("/rename", async (req, res) => {
         destRevision: req.body.destRevision || null,
         destExpectedAbsent: req.body.destExpectedAbsent === true,
       },
+      {
+        paths: [oldRel, newRel],
+        from: oldRel,
+        to: newRel,
+        sourceRevision: req.body.sourceRevision || null,
+        destRevision: req.body.destRevision || null,
+        destExpectedAbsent: req.body.destExpectedAbsent === true,
+      },
       async () => {
         await assertRevision(oldResolved, req.body.sourceRevision);
         await flushPendingSubtree(oldResolved);
@@ -587,11 +614,7 @@ router.post("/rename", async (req, res) => {
       },
     );
 
-    res.json(outcome.response);
-
-    if (!outcome.replayed) {
-      applyToTree(req, outcome.event);
-    }
+    sendMutationResult(req, res, outcome);
   } catch (e) {
     sendMutationError(res, e);
   }
@@ -637,6 +660,14 @@ router.post("/copyFile", async (req, res) => {
         destRevision: req.body.destRevision || null,
         destExpectedAbsent: req.body.destExpectedAbsent === true,
       },
+      {
+        paths: [srcRel, destRel],
+        src: srcRel,
+        dest: destRel,
+        sourceRevision: req.body.sourceRevision || null,
+        destRevision: req.body.destRevision || null,
+        destExpectedAbsent: req.body.destExpectedAbsent === true,
+      },
       async () => {
         await assertRevision(srcResolved, req.body.sourceRevision);
         await flushPending(srcResolved);
@@ -656,11 +687,7 @@ router.post("/copyFile", async (req, res) => {
       },
     );
 
-    res.json(outcome.response);
-
-    if (!outcome.replayed) {
-      applyToTree(req, outcome.event);
-    }
+    sendMutationResult(req, res, outcome);
   } catch (e) {
     sendMutationError(res, e);
   }
@@ -681,6 +708,11 @@ router.delete("/unlink", async (req, res) => {
       req,
       "unlink",
       { path: rel, expectedRevision: req.query.expectedRevision || null },
+      {
+        paths: [rel],
+        path: rel,
+        expectedRevision: req.query.expectedRevision || null,
+      },
       async () => {
         await supersedePending(resolved, async () => {
           await assertRevision(resolved, req.query.expectedRevision);
@@ -694,11 +726,7 @@ router.delete("/unlink", async (req, res) => {
       },
     );
 
-    res.json(outcome.response);
-
-    if (!outcome.replayed) {
-      applyToTree(req, outcome.event);
-    }
+    sendMutationResult(req, res, outcome);
   } catch (e) {
     sendMutationError(res, e);
   }
@@ -718,6 +746,11 @@ router.delete("/rmdir", async (req, res) => {
       req,
       "rmdir",
       { path: rel, expectedRevision: req.query.expectedRevision || null },
+      {
+        paths: [rel],
+        path: rel,
+        expectedRevision: req.query.expectedRevision || null,
+      },
       async () => {
         await supersedePendingSubtree(resolved, async () => {
           await assertRevision(resolved, req.query.expectedRevision);
@@ -731,11 +764,7 @@ router.delete("/rmdir", async (req, res) => {
       },
     );
 
-    res.json(outcome.response);
-
-    if (!outcome.replayed) {
-      applyToTree(req, outcome.event);
-    }
+    sendMutationResult(req, res, outcome);
   } catch (e) {
     sendMutationError(res, e);
   }
@@ -760,6 +789,11 @@ router.delete("/rm", async (req, res) => {
         recursive,
         expectedRevision: req.query.expectedRevision || null,
       },
+      {
+        paths: [rel],
+        path: rel,
+        expectedRevision: req.query.expectedRevision || null,
+      },
       async () => {
         const remove = async () => {
           await assertRevision(resolved, req.query.expectedRevision);
@@ -779,11 +813,7 @@ router.delete("/rm", async (req, res) => {
       },
     );
 
-    res.json(outcome.response);
-
-    if (!outcome.replayed) {
-      applyToTree(req, outcome.event);
-    }
+    sendMutationResult(req, res, outcome);
   } catch (e) {
     sendMutationError(res, e);
   }
@@ -821,6 +851,12 @@ router.post("/utimes", async (req, res) => {
       {
         path: rel,
         atime: req.body.atime,
+        mtime: req.body.mtime,
+        expectedRevision: req.body.expectedRevision || null,
+      },
+      {
+        paths: [rel],
+        path: rel,
         mtime: req.body.mtime,
         expectedRevision: req.body.expectedRevision || null,
       },
@@ -868,11 +904,7 @@ router.post("/utimes", async (req, res) => {
       },
     );
 
-    res.json(outcome.response);
-
-    if (!outcome.replayed) {
-      applyToTree(req, outcome.event);
-    }
+    sendMutationResult(req, res, outcome);
   } catch (e) {
     sendMutationError(res, e);
   }

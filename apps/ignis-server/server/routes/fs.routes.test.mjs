@@ -380,6 +380,37 @@ describe("idempotent mutation replay", () => {
     expect(onDisk("log.md")).toBe("base+once");
   });
 
+  it("replays the original success when the server died before the receipt was written", async () => {
+    const { _test: journal } = require("../idempotency");
+    const request = {
+      path: "crash.md",
+      content: "landed before the crash",
+      expectedAbsent: true,
+      operationId: "crash-before-receipt",
+    };
+
+    const first = await postJson("writeFile", request);
+    const firstBody = await first.json();
+    const receipt = journal.receiptPath(DATA_ROOT, VAULT_ID, request.operationId);
+    const record = JSON.parse(fs.readFileSync(receipt, "utf-8"));
+
+    // Rewind the journal to the state a crash leaves: prepared, no response.
+    fs.writeFileSync(
+      receipt,
+      JSON.stringify({ ...record, state: "prepared", response: undefined }),
+    );
+
+    const replay = await postJson("writeFile", request);
+
+    expect(first.ok).toBe(true);
+    expect(replay.status).toBe(200);
+    await expect(replay.json()).resolves.toEqual(firstBody);
+    expect(onDisk("crash.md")).toBe("landed before the crash");
+    expect(JSON.parse(fs.readFileSync(receipt, "utf-8"))).toMatchObject({
+      recovered: true,
+    });
+  });
+
   it("rejects an operation ID reused for different content", async () => {
     const first = await postJson("writeFile", {
       path: "note.md",
