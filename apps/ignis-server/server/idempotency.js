@@ -17,7 +17,10 @@
 const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
-const { atomicFile: { atomicWriteFile } } = require("@ignis/server-core");
+const {
+  atomicFile: { atomicWriteFile, removeStaleTempFiles },
+  resolveVaultPath,
+} = require("@ignis/server-core");
 const { inspect, describePaths, revisionsOf } = require("./mutation-recovery");
 
 const RECEIPT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -297,10 +300,42 @@ async function runIdempotentMutation({
   };
 }
 
+// A crash inside atomic replacement leaves a sibling temp file (.ignis-tmp-<name>-...) next to
+// each target path. The startup pass runs before any mutation, so no writer owns them.
+function removeVaultTempFiles(record, vaultRoot) {
+  let removed = 0;
+
+  for (const rel of record.intent?.paths || []) {
+    const abs = resolveVaultPath(vaultRoot, rel);
+
+    if (!abs) {
+      continue;
+    }
+
+    try {
+      removed += removeStaleTempFiles(abs);
+    } catch (error) {
+      console.warn(
+        `[journal] Could not remove temp files for an interrupted mutation: ${error.code || error.message}`,
+      );
+    }
+  }
+
+  return removed;
+}
+
 // Startup pass: finalize or abort every interrupted mutation, and drop temp files left by a
-// crash during a journal write. getVaultPath(vaultId) maps a record to its vault directory.
+// crash during a journal write or during the vault file's atomic replacement.
+// getVaultPath(vaultId) maps a record to its vault directory.
 async function recoverJournal({ dataRoot, getVaultPath }) {
-  const stats = { prepared: 0, finalized: 0, aborted: 0, corrupt: 0, temps: 0 };
+  const stats = {
+    prepared: 0,
+    finalized: 0,
+    aborted: 0,
+    corrupt: 0,
+    temps: 0,
+    vaultTemps: 0,
+  };
   const root = journalRoot(dataRoot);
   let vaultDirs;
 
@@ -358,6 +393,10 @@ async function recoverJournal({ dataRoot, getVaultPath }) {
       const next = await recoverRecord(file, record, vaultRoot);
 
       stats[next.state === "committed" ? "finalized" : "aborted"] += 1;
+
+      if (vaultRoot) {
+        stats.vaultTemps += removeVaultTempFiles(record, vaultRoot);
+      }
     }
   }
 

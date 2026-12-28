@@ -44,7 +44,7 @@ setRecoveryPromise(
     (stats) => {
       if (stats.prepared > 0 || stats.corrupt > 0) {
         console.warn(
-          `[journal] Recovered ${stats.prepared} interrupted mutation(s): ${stats.finalized} finalized, ${stats.aborted} aborted; ${stats.corrupt} corrupt record(s) skipped`,
+          `[journal] Recovered ${stats.prepared} interrupted mutation(s): ${stats.finalized} finalized, ${stats.aborted} aborted; ${stats.corrupt} corrupt record(s) skipped; ${stats.vaultTemps} partial temp file(s) removed`,
         );
       }
     },

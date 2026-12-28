@@ -312,6 +312,78 @@ describe("crash recovery (SIGKILL in a child process)", () => {
   });
 });
 
+describe("partial temp files from a crash during atomic replacement", () => {
+  // Crash with the temp file half written (never renamed): the note keeps its old text and the
+  // startup pass removes the orphaned temp next to it.
+  function crashMidReplace(operationId, request, rel) {
+    const script = `
+      const fs = require("fs");
+      const path = require("path");
+      const { runIdempotentMutation } = require(${JSON.stringify(IDEMPOTENCY_MODULE)});
+      const spec = JSON.parse(process.env.CRASH_SPEC);
+
+      runIdempotentMutation({
+        ...spec.request,
+        dataRoot: spec.dataRoot,
+        vaultId: spec.vaultId,
+        vaultRoot: spec.vaultRoot,
+        operationId: spec.operationId,
+        mutate: async () => {
+          const target = path.join(spec.vaultRoot, spec.rel);
+          const temp = path.join(path.dirname(target), ".ignis-tmp-" + path.basename(target) + "-1-crash");
+          fs.writeFileSync(temp, "half of the new te");
+          process.kill(process.pid, "SIGKILL");
+          await new Promise(() => {});
+        },
+      });
+    `;
+    const result = spawnSync(process.execPath, ["-e", script], {
+      env: {
+        ...process.env,
+        CRASH_SPEC: JSON.stringify({
+          dataRoot,
+          vaultRoot,
+          vaultId: VAULT_ID,
+          operationId,
+          request,
+          rel,
+        }),
+      },
+      encoding: "utf-8",
+      timeout: 20000,
+    });
+
+    expect(result.signal).toBe("SIGKILL");
+  }
+
+  it("keeps the old note and removes the orphaned temp at startup", async () => {
+    fs.mkdirSync(abs("dir"));
+    fs.writeFileSync(abs("dir/note.md"), "old text");
+    fs.writeFileSync(abs("dir/other.md"), "unrelated");
+    fs.writeFileSync(abs("dir/.ignis-tmp-other.md-1-keep"), "not ours");
+    const request = writeRequest("dir/note.md", "new text", {
+      expectedRevision: revisionOf("dir/note.md"),
+    });
+
+    crashMidReplace("op-mid-replace", request, "dir/note.md");
+
+    expect(fs.readdirSync(abs("dir"))).toContain(".ignis-tmp-note.md-1-crash");
+
+    await expect(recover()).resolves.toMatchObject({
+      prepared: 1,
+      aborted: 1,
+      vaultTemps: 1,
+    });
+
+    expect(fs.readFileSync(abs("dir/note.md"), "utf-8")).toBe("old text");
+    expect(fs.readdirSync(abs("dir")).sort()).toEqual([
+      ".ignis-tmp-other.md-1-keep",
+      "note.md",
+      "other.md",
+    ]);
+  });
+});
+
 // Each operation: perform it, then rewind the record to "prepared" to reproduce the on-disk
 // state of a crash between filesystem commit and receipt.
 async function crashAfter(operationId, request, mutateDisk) {
