@@ -198,6 +198,11 @@ const server = app.listen(config.port, async () => {
   console.log(`[ignis] Server running on http://localhost:${config.port}`);
   console.log(`[ignis] Vault root: ${config.vaultRoot}`);
   console.log(`[ignis] Vaults: ${Object.keys(config.vaults).join(", ")}`);
+  console.log(
+    config.safetyMode
+      ? "[ignis] Production safety mode: on (vault and sync administration disabled, deletes quarantined)"
+      : `${ANSI_YELLOW}[ignis] Production safety mode: OFF (IGNIS_SAFETY_MODE=off). Use only for development.${ANSI_RESET}`,
+  );
 
   if (hostAllowlist) {
     console.log(
@@ -221,10 +226,11 @@ const server = app.listen(config.port, async () => {
 
   app.use(errorHandler);
 
-  await migratePluginsFromAllVaults(config.vaultRoot, [
-    BRIDGE_PLUGIN_ID,
-    ...bundledPluginDirs.map((d) => d.bundledPluginId),
-  ]);
+  await migratePluginsFromAllVaults(
+    config.vaultRoot,
+    [BRIDGE_PLUGIN_ID, ...bundledPluginDirs.map((d) => d.bundledPluginId)],
+    { dataRoot: config.dataRoot },
+  ).catch((e) => console.error("[ignis] Plugin migration failed:", e.message));
 
   bootstrapCache
     .warmUp()

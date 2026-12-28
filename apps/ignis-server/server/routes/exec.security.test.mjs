@@ -29,6 +29,8 @@ fs.copyFileSync(nodeRealpath, UNLISTED);
 
 process.env.VAULT_ROOT = VAULT_ROOT;
 process.env.DATA_ROOT = DATA_ROOT;
+// Command execution exists only with production safety mode explicitly off.
+process.env.IGNIS_SAFETY_MODE = "off";
 process.env.EXPERIMENTAL_UNSAFE_CHILD_PROCESS =
   "i-accept-remote-code-execution";
 process.env.EXPERIMENTAL_UNSAFE_CHILD_PROCESS_BINARIES = node;

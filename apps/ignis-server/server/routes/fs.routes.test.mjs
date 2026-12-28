@@ -340,6 +340,114 @@ describe("writeFile creation precondition", () => {
   });
 });
 
+describe("deletes go to the quarantine, never permanent removal", () => {
+  const quarantined = () => {
+    const root = path.join(DATA_ROOT, "quarantine");
+
+    if (!fs.existsSync(root)) {
+      return [];
+    }
+
+    return fs.readdirSync(root).map((id) => ({
+      id,
+      manifest: JSON.parse(
+        fs.readFileSync(path.join(root, id, "manifest.json"), "utf-8"),
+      ),
+      files: path.join(root, id, "files"),
+    }));
+  };
+
+  beforeEach(() => {
+    fs.rmSync(path.join(DATA_ROOT, "quarantine"), {
+      recursive: true,
+      force: true,
+    });
+  });
+
+  it("unlink moves the file into a timestamped quarantine entry outside the vault", async () => {
+    await writeFile("notes/gone.md", "keep these bytes", {
+      expectedAbsent: true,
+    });
+    const res = await unlink("notes/gone.md");
+
+    expect(res.ok).toBe(true);
+    expect(exists("notes/gone.md")).toBe(false);
+
+    const [entry] = quarantined();
+    expect(entry.id).toMatch(/^\d{4}-\d{2}-\d{2}T[\d-]+Z-[0-9a-f]{8}$/);
+    expect(entry.manifest).toMatchObject({
+      state: "quarantined",
+      vaultId: VAULT_ID,
+      path: "notes/gone.md",
+      operation: "unlink",
+    });
+    expect(
+      fs.readFileSync(path.join(entry.files, "notes/gone.md"), "utf-8"),
+    ).toBe("keep these bytes");
+    expect(entry.files.startsWith(vaultDir)).toBe(false);
+  });
+
+  it("recursive rm moves the whole folder", async () => {
+    fs.mkdirSync(abs("tree/deep"), { recursive: true });
+    fs.writeFileSync(abs("tree/deep/a.md"), "a");
+    fs.writeFileSync(abs("tree/b.md"), "b");
+
+    const res = await rmRecursive("tree");
+
+    expect(res.ok).toBe(true);
+    expect(exists("tree")).toBe(false);
+
+    const [entry] = quarantined();
+    expect(entry.manifest.operation).toBe("rm");
+    expect(
+      fs.readFileSync(path.join(entry.files, "tree/deep/a.md"), "utf-8"),
+    ).toBe("a");
+    expect(fs.readFileSync(path.join(entry.files, "tree/b.md"), "utf-8")).toBe(
+      "b",
+    );
+  });
+
+  it("rmdir moves an empty folder and still refuses a non-empty one", async () => {
+    fs.mkdirSync(abs("empty"));
+    fs.mkdirSync(abs("full"));
+    fs.writeFileSync(abs("full/x.md"), "x");
+
+    expect((await rmdir("empty")).ok).toBe(true);
+    const refused = await rmdir("full");
+
+    expect(refused.ok).toBe(false);
+    expect(exists("empty")).toBe(false);
+    expect(fs.readFileSync(abs("full/x.md"), "utf-8")).toBe("x");
+    expect(quarantined().map((e) => e.manifest.path)).toEqual(["empty"]);
+  });
+
+  it("unlink of a folder and non-recursive rm of a folder are refused", async () => {
+    fs.mkdirSync(abs("dir"));
+
+    expect((await unlink("dir")).ok).toBe(false);
+    expect((await remove("rm", "dir", "&recursive=false")).ok).toBe(false);
+    expect(exists("dir")).toBe(true);
+    expect(quarantined()).toEqual([]);
+  });
+
+  it("refuses deleting the vault root", async () => {
+    const res = await rmRecursive("");
+
+    expect(res.status).toBe(403);
+    expect(fs.existsSync(vaultDir)).toBe(true);
+    expect(quarantined()).toEqual([]);
+  });
+
+  it("a stale delete moves nothing", async () => {
+    await writeFile("s.md", "current", { expectedAbsent: true });
+    const res = await unlink("s.md", { expectedRevision: "v1:f:stale" });
+
+    expect(res.status).toBe(409);
+    expect(onDisk("s.md")).toBe("current");
+    expect(quarantined()).toEqual([]);
+  });
+});
+
 describe("idempotent mutation replay", () => {
   it("returns the original write response without applying the update twice", async () => {
     const request = {

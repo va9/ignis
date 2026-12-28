@@ -90,6 +90,31 @@ function getVaultPath(id) {
   return Object.prototype.hasOwnProperty.call(vaults, id) ? vaults[id] : null;
 }
 
+// Production safety mode is on unless IGNIS_SAFETY_MODE is explicitly "off" (or "false").
+function readSafetyMode() {
+  const raw = process.env.IGNIS_SAFETY_MODE;
+
+  if (raw === undefined || raw === "") {
+    return true;
+  }
+
+  const value = raw.trim().toLowerCase();
+
+  if (value === "off" || value === "false") {
+    return false;
+  }
+
+  if (value !== "on" && value !== "true") {
+    console.warn(
+      "[safety] IGNIS_SAFETY_MODE must be on or off; keeping safety mode on.",
+    );
+  }
+
+  return true;
+}
+
+const safetyMode = readSafetyMode();
+
 const CHILD_PROCESS_ENABLING_VALUE = "i-accept-remote-code-execution";
 const CHILD_PROCESS_ENV_PREFIX = "EXPERIMENTAL_UNSAFE_CHILD_PROCESS_ENV_";
 
@@ -151,6 +176,13 @@ function isChildProcessEnabled() {
     return false;
   }
 
+  if (safetyMode) {
+    console.warn(
+      "[exec] EXPERIMENTAL_UNSAFE_CHILD_PROCESS is ignored while production safety mode is on (IGNIS_SAFETY_MODE).",
+    );
+    return false;
+  }
+
   return true;
 }
 
@@ -207,6 +239,9 @@ module.exports = {
 
   devSuppressWriteFailures: process.env.DEV_SUPPRESS_WRITE_FAILURES === "true",
   devForceReadingView: process.env.DEV_FORCE_READING_VIEW === "true",
+
+  // Mutable so tests can switch it; read at request time by safety-mode.js.
+  safetyMode,
 
   childProcessEnabled,
   childProcessBinaries: splitList(

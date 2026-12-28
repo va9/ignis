@@ -7,6 +7,8 @@ const settings = require("../settings");
 const treeReconcile = require("../cache/reconcile");
 const { withWatcherStopped } = require("../vault/lifecycle");
 const { sanitizeError } = require("@ignis/server-core");
+const { refuseInSafetyMode } = require("../safety-mode");
+const { moveToQuarantine } = require("../quarantine");
 
 const router = createRouter();
 
@@ -92,7 +94,7 @@ router.post("/refresh", async (req, res) => {
 });
 
 // POST /api/vault/create { name } - create a new vault in VAULT_ROOT
-router.post("/create", async (req, res) => {
+router.post("/create", refuseInSafetyMode("Vault creation"), async (req, res) => {
   const name = req.body?.name;
 
   if (!isValidVaultName(name)) {
@@ -121,7 +123,7 @@ router.post("/create", async (req, res) => {
 });
 
 // POST /api/vault/rename { vault, name } - rename a vault
-router.post("/rename", async (req, res) => {
+router.post("/rename", refuseInSafetyMode("Vault rename"), async (req, res) => {
   const vaultId = req.body?.vault;
   const newName = req.body?.name;
 
@@ -179,8 +181,8 @@ router.post("/rename", async (req, res) => {
   }
 });
 
-// DELETE /api/vault/remove?vault=<id> - remove a vault from disk
-router.delete("/remove", async (req, res) => {
+// DELETE /api/vault/remove?vault=<id> - move a vault into DATA_ROOT/quarantine
+router.delete("/remove", refuseInSafetyMode("Vault removal"), async (req, res) => {
   const vaultId = req.query.vault;
   const vaultPath = config.getVaultPath(vaultId);
 
@@ -190,7 +192,14 @@ router.delete("/remove", async (req, res) => {
 
   try {
     await withWatcherStopped(vaultId, vaultPath, () =>
-      fs.promises.rm(vaultPath, { recursive: true, force: true }),
+      moveToQuarantine({
+        dataRoot: config.dataRoot,
+        vaultRoot: vaultPath,
+        vaultId,
+        absPath: vaultPath,
+        relPath: "",
+        operation: "vault-remove",
+      }),
     );
 
     config.refreshVaults();

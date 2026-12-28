@@ -69,6 +69,10 @@ beforeEach(() => {
   config.refreshVaults();
   settings.update({ trustedVaults: [] });
   fs.rmSync(SETTINGS_FILE, { force: true });
+  fs.rmSync(path.join(DATA_ROOT, "quarantine"), {
+    recursive: true,
+    force: true,
+  });
 });
 
 afterEach(() => {
@@ -110,7 +114,99 @@ describe("manual refresh", () => {
   });
 });
 
+const create = (name) =>
+  fetch(`${base}/api/vault/create`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ name }),
+  });
+
+const quarantineEntries = () => {
+  const dir = path.join(DATA_ROOT, "quarantine");
+
+  return fs.existsSync(dir) ? fs.readdirSync(dir) : [];
+};
+
+describe("production safety mode on the vault routes", () => {
+  it("is on by default", () => {
+    expect(config.safetyMode).toBe(true);
+  });
+
+  it("refuses vault creation, rename and removal and changes nothing", async () => {
+    for (const res of [
+      await create("new-vault"),
+      await rename(VAULT_ID, RENAMED_ID),
+      await remove(VAULT_ID),
+    ]) {
+      expect(res.status).toBe(403);
+      await expect(res.json()).resolves.toMatchObject({ code: "ESAFETYMODE" });
+    }
+
+    expect(fs.existsSync(path.join(VAULT_ROOT, "new-vault"))).toBe(false);
+    expect(fs.existsSync(path.join(VAULT_ROOT, VAULT_ID))).toBe(true);
+    expect(fs.existsSync(path.join(VAULT_ROOT, RENAMED_ID))).toBe(false);
+    expect(quarantineEntries()).toEqual([]);
+  });
+
+  it("keeps the read and refresh routes available", async () => {
+    expect((await fetch(`${base}/api/vault/list`)).status).toBe(200);
+    expect(
+      (await fetch(`${base}/api/vault/info?vault=${VAULT_ID}`)).status,
+    ).toBe(200);
+  });
+});
+
+describe("vault removal with safety mode off", () => {
+  beforeEach(() => {
+    config.safetyMode = false;
+  });
+
+  afterEach(() => {
+    config.safetyMode = true;
+  });
+
+  it("moves the vault into the quarantine under DATA_ROOT, never deleting it", async () => {
+    fs.writeFileSync(path.join(VAULT_ROOT, VAULT_ID, "keep.md"), "keep me");
+
+    const res = await remove(VAULT_ID);
+
+    expect(res.status).toBe(200);
+    expect(fs.existsSync(path.join(VAULT_ROOT, VAULT_ID))).toBe(false);
+
+    const [entry] = quarantineEntries();
+    const entryDir = path.join(DATA_ROOT, "quarantine", entry);
+
+    expect(entry).toMatch(
+      /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z-[0-9a-f]{8}$/,
+    );
+    expect(
+      fs.readFileSync(
+        path.join(entryDir, "files", VAULT_ID, "keep.md"),
+        "utf-8",
+      ),
+    ).toBe("keep me");
+    expect(
+      JSON.parse(
+        fs.readFileSync(path.join(entryDir, "manifest.json"), "utf-8"),
+      ),
+    ).toMatchObject({
+      state: "quarantined",
+      vaultId: VAULT_ID,
+      operation: "vault-remove",
+    });
+  });
+});
+
 describe("trusted vaults through the vault routes", () => {
+  // Rename and remove are administration routes; they exist only with safety mode off.
+  beforeEach(() => {
+    config.safetyMode = false;
+  });
+
+  afterEach(() => {
+    config.safetyMode = true;
+  });
+
   it("reports trust on the vault info fallback", async () => {
     settings.update({ trustedVaults: [VAULT_ID] });
 

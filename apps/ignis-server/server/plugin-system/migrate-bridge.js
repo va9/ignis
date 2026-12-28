@@ -1,17 +1,25 @@
 // Legacy migration, remove at some point.
 const fs = require("fs");
 const path = require("path");
+const { moveToQuarantine } = require("../quarantine");
 
 const BRIDGE_PLUGIN_ID = "ignis-bridge";
 
 // Old vaults still have bridge in .obsidian/plugins from before it became virtual.
-async function migratePluginFromVault(vaultPath, vaultName, pluginId) {
+async function migratePluginFromVault(vaultPath, vaultName, pluginId, dataRoot) {
   let didWork = false;
 
   const pluginDir = path.join(vaultPath, ".obsidian", "plugins", pluginId);
 
   if (await fs.promises.stat(pluginDir).catch(() => null)) {
-    await fs.promises.rm(pluginDir, { recursive: true, force: true });
+    await moveToQuarantine({
+      dataRoot,
+      vaultRoot: vaultPath,
+      vaultId: vaultName,
+      absPath: pluginDir,
+      relPath: `.obsidian/plugins/${pluginId}`,
+      operation: "plugin-migration",
+    });
     didWork = true;
   }
 
@@ -37,7 +45,7 @@ async function migratePluginFromVault(vaultPath, vaultName, pluginId) {
   return didWork;
 }
 
-async function migratePluginsFromAllVaults(vaultRoot, pluginIds) {
+async function migratePluginsFromAllVaults(vaultRoot, pluginIds, { dataRoot }) {
   if (!(await fs.promises.stat(vaultRoot).catch(() => null))) {
     return;
   }
@@ -52,7 +60,7 @@ async function migratePluginsFromAllVaults(vaultRoot, pluginIds) {
     const vaultPath = path.join(vaultRoot, entry.name);
 
     for (const pluginId of pluginIds) {
-      await migratePluginFromVault(vaultPath, entry.name, pluginId);
+      await migratePluginFromVault(vaultPath, entry.name, pluginId, dataRoot);
     }
   }
 }

@@ -6,8 +6,27 @@ const { SYNC_MODES, keysOf } = require("./sync-options");
 const SYNC_MODE_KEYS = keysOf(SYNC_MODES);
 const MAX_LOG_LIMIT = 2000;
 const { sanitizeError } = require("@ignis/server-core");
+const { refuseInSafetyMode } = require("../../safety-mode");
+
+// Account and lifecycle administration. Status, logs and the state list stay readable.
+const ADMIN_POST_ROUTES = [
+  "/login",
+  "/logout",
+  "/setup",
+  "/config",
+  "/start",
+  "/stop",
+  "/unlink",
+  "/create-remote-vault",
+];
+const ADMIN_GET_ROUTES = ["/remote-vaults"];
 
 function mountRoutes(router, plugin) {
+  const refuse = refuseInSafetyMode("Headless Sync administration");
+
+  router.post(ADMIN_POST_ROUTES, refuse);
+  router.get(ADMIN_GET_ROUTES, refuse);
+
   router.get("/status", (req, res) => {
     const ctx = plugin.getCtx();
     const obStatus = plugin.getObStatus();

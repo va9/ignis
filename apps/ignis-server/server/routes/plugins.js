@@ -6,12 +6,18 @@ const {
 } = require("../plugin-system/manager");
 const { sanitizeError } = require("@ignis/server-core");
 const bootstrapCache = require("../cache");
+const { refuseInSafetyMode } = require("../safety-mode");
 
 const router = createRouter();
 
 router.get("/", (req, res) => {
   res.json(getDiscoveredPlugins());
 });
+
+router.post(
+  ["/:pluginId/enable", "/:pluginId/disable"],
+  refuseInSafetyMode("Server plugin administration"),
+);
 
 router.post("/:pluginId/enable", async (req, res) => {
   const vaultId = req.body?.vault;

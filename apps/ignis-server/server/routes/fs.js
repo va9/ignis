@@ -26,6 +26,7 @@ const {
 const bootstrapCache = require("../cache");
 const { runIdempotentMutation } = require("../idempotency");
 const { digestBytes } = require("../mutation-recovery");
+const { moveToQuarantine } = require("../quarantine");
 
 const router = createRouter();
 const mutationTails = new Map();
@@ -63,6 +64,10 @@ function revisionStatus(error) {
 
   if (error.code === "EINVAL") {
     return 400;
+  }
+
+  if (error.code === "EACCES") {
+    return 403;
   }
 
   if (error.code === "ENOENT") {
@@ -103,6 +108,29 @@ function sendMutationResult(req, res, outcome) {
   if (!outcome.replayed) {
     applyToTree(req, outcome.event);
   }
+}
+
+function codeError(message, code) {
+  const error = new Error(message);
+
+  error.code = code;
+  return error;
+}
+
+// Deletes never remove data permanently: the entry moves to DATA_ROOT/quarantine.
+async function quarantineEntry(req, resolved, rel, operation) {
+  if (!rel) {
+    throw codeError("The vault root cannot be deleted", "EACCES");
+  }
+
+  await moveToQuarantine({
+    dataRoot: config.dataRoot,
+    vaultRoot: req._vaultRoot,
+    vaultId: req._vaultId,
+    absPath: resolved,
+    relPath: rel,
+    operation,
+  });
 }
 
 function sendMutationError(res, error) {
@@ -716,7 +744,12 @@ router.delete("/unlink", async (req, res) => {
       async () => {
         await supersedePending(resolved, async () => {
           await assertRevision(resolved, req.query.expectedRevision);
-          await fs.promises.unlink(resolved);
+
+          if ((await fs.promises.lstat(resolved)).isDirectory()) {
+            throw codeError("EISDIR: illegal operation on a directory, unlink", "EISDIR");
+          }
+
+          await quarantineEntry(req, resolved, rel, "unlink");
         });
 
         return {
@@ -754,7 +787,16 @@ router.delete("/rmdir", async (req, res) => {
       async () => {
         await supersedePendingSubtree(resolved, async () => {
           await assertRevision(resolved, req.query.expectedRevision);
-          await fs.promises.rmdir(resolved);
+
+          if (!(await fs.promises.lstat(resolved)).isDirectory()) {
+            throw codeError("ENOTDIR: not a directory, rmdir", "ENOTDIR");
+          }
+
+          if ((await fs.promises.readdir(resolved)).length > 0) {
+            throw codeError("ENOTEMPTY: directory not empty, rmdir", "ENOTEMPTY");
+          }
+
+          await quarantineEntry(req, resolved, rel, "rmdir");
         });
 
         return {
@@ -797,7 +839,12 @@ router.delete("/rm", async (req, res) => {
       async () => {
         const remove = async () => {
           await assertRevision(resolved, req.query.expectedRevision);
-          await fs.promises.rm(resolved, { recursive });
+
+          if (!recursive && (await fs.promises.lstat(resolved)).isDirectory()) {
+            throw codeError("Path is a directory", "ERR_FS_EISDIR");
+          }
+
+          await quarantineEntry(req, resolved, rel, "rm");
         };
 
         if (recursive) {

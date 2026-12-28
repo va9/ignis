@@ -166,13 +166,65 @@ describe("dev flags", () => {
   });
 });
 
+describe("production safety mode", () => {
+  afterEach(() => {
+    delete process.env.IGNIS_SAFETY_MODE;
+    delete process.env.EXPERIMENTAL_UNSAFE_CHILD_PROCESS;
+    vi.restoreAllMocks();
+  });
+
+  it("is on by default", () => {
+    delete process.env.IGNIS_SAFETY_MODE;
+
+    expect(loadConfig().safetyMode).toBe(true);
+  });
+
+  it("turns off only for an explicit off or false", () => {
+    for (const value of ["off", "OFF", "false", " off "]) {
+      process.env.IGNIS_SAFETY_MODE = value;
+
+      expect(loadConfig().safetyMode, value).toBe(false);
+    }
+  });
+
+  it("stays on for on, true, and unknown values", () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    for (const value of ["on", "true", "0", "no", "disabled"]) {
+      process.env.IGNIS_SAFETY_MODE = value;
+
+      expect(loadConfig().safetyMode, value).toBe(true);
+    }
+  });
+
+  it.skipIf(isWin32)(
+    "keeps command execution off even with the enabling value",
+    () => {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      process.env.IGNIS_SAFETY_MODE = "on";
+      process.env.EXPERIMENTAL_UNSAFE_CHILD_PROCESS =
+        "i-accept-remote-code-execution";
+
+      expect(loadConfig().childProcessEnabled).toBe(false);
+      expect(warn.mock.calls.flat().join(" ")).toContain("IGNIS_SAFETY_MODE");
+    },
+  );
+});
+
 describe("child process bridge", () => {
+  // Command execution exists only with production safety mode explicitly off.
+  beforeEach(() => {
+    process.env.IGNIS_SAFETY_MODE = "off";
+  });
+
   afterEach(() => {
     for (const key of Object.keys(process.env)) {
       if (key.startsWith("EXPERIMENTAL_UNSAFE_CHILD_PROCESS")) {
         delete process.env[key];
       }
     }
+
+    delete process.env.IGNIS_SAFETY_MODE;
 
     vi.restoreAllMocks();
   });
@@ -251,6 +303,7 @@ describe.skipIf(isWin32)("child process environment variables", () => {
   let warnSpy;
 
   beforeEach(() => {
+    process.env.IGNIS_SAFETY_MODE = "off";
     process.env.EXPERIMENTAL_UNSAFE_CHILD_PROCESS =
       "i-accept-remote-code-execution";
     warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -262,6 +315,8 @@ describe.skipIf(isWin32)("child process environment variables", () => {
         delete process.env[key];
       }
     }
+
+    delete process.env.IGNIS_SAFETY_MODE;
 
     vi.restoreAllMocks();
   });

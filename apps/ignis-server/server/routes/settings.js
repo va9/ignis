@@ -7,6 +7,7 @@ const {
 const config = require("../config");
 const settings = require("../settings");
 const bootstrapCache = require("../cache");
+const safetyMode = require("../safety-mode");
 
 const router = createRouter();
 
@@ -218,6 +219,15 @@ router.post("/", async (req, res) => {
   }
 
   const previous = settings.getAll();
+
+  if (safetyMode.isOn()) {
+    const reason = safetyMode.proxyWideningReason(clean, previous);
+
+    if (reason) {
+      return res.status(403).json(safetyMode.refusal(reason));
+    }
+  }
+
   let effective;
 
   try {

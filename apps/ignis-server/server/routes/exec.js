@@ -2,6 +2,7 @@ const { createRouter } = require("../async-router");
 const { sanitizeError, writeCoalescer } = require("@ignis/server-core");
 const config = require("../config");
 const { broker } = require("../exec/broker");
+const safetyMode = require("../safety-mode");
 
 const router = createRouter();
 
@@ -42,7 +43,7 @@ function logEnvRefusal(name) {
 }
 
 router.post("/", async (req, res) => {
-  if (!config.childProcessEnabled) {
+  if (!config.childProcessEnabled || safetyMode.isOn()) {
     return res.status(403).json(DISABLED);
   }
 
