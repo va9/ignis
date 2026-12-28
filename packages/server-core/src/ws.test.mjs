@@ -6,7 +6,7 @@ import fs from "fs";
 import os from "os";
 
 const require = createRequire(import.meta.url);
-const { setupWebSocket, heartbeatSweep } = require("./ws.js");
+const { setupWebSocket, heartbeatSweep, isSameOrigin } = require("./ws.js");
 const { createHostAllowlist } = require("./host-allowlist.js");
 const { WebSocket } = require("ws");
 const watcher = require("./watcher.js");
@@ -57,7 +57,9 @@ describe("closeVaultSockets", () => {
 
   function connect(vaultId) {
     return new Promise((resolve, reject) => {
-      const ws = new WebSocket(`${base}/ws?vault=${vaultId}`);
+      const ws = new WebSocket(`${base}/ws?vault=${vaultId}`, {
+        origin: base.replace("ws://", "http://"),
+      });
 
       ws.on("open", () => resolve(ws));
       ws.on("error", reject);
@@ -132,7 +134,9 @@ describe("closeVaultSockets", () => {
   });
 
   it("survives a refused client sending an invalid frame", async () => {
-    const refused = new WebSocket(`${base}/ws?vault=missing`);
+    const refused = new WebSocket(`${base}/ws?vault=missing`, {
+      origin: base.replace("ws://", "http://"),
+    });
     const refusedClosed = closeCode(refused);
 
     refused.on("open", () =>
@@ -166,6 +170,117 @@ describe("closeVaultSockets", () => {
   });
 });
 
+describe("isSameOrigin", () => {
+  it("accepts the exact origin of the Host header, with default ports", () => {
+    expect(isSameOrigin("http://127.0.0.1:8080", "127.0.0.1:8080")).toBe(true);
+    expect(isSameOrigin("https://notes.example.com", "notes.example.com")).toBe(
+      true,
+    );
+    expect(
+      isSameOrigin("https://notes.example.com", "Notes.Example.com:443"),
+    ).toBe(true);
+    expect(isSameOrigin("http://[::1]:8080", "[::1]:8080")).toBe(true);
+  });
+
+  it("refuses a missing, opaque, malformed or different origin", () => {
+    for (const [origin, host] of [
+      [undefined, "127.0.0.1:8080"],
+      ["null", "127.0.0.1:8080"],
+      ["not a url", "127.0.0.1:8080"],
+      ["http://evil.example", "127.0.0.1:8080"],
+      ["http://127.0.0.1:9999", "127.0.0.1:8080"],
+      ["https://notes.example.com", "notes.example.com:80"],
+      ["file://", "127.0.0.1"],
+      ["http://127.0.0.1:8080/", "127.0.0.1:8080"],
+      ["http://127.0.0.1:8080", "127.0.0.1:8080/path"],
+      ["http://127.0.0.1:8080", undefined],
+    ]) {
+      expect(isSameOrigin(origin, host), `${origin} vs ${host}`).toBe(false);
+    }
+  });
+});
+
+describe("origin check defaults", () => {
+  let tmpDir;
+  const servers = [];
+
+  async function start(opts = {}) {
+    const server = http.createServer();
+    const wss = setupWebSocket(server, {
+      getVaultPath: (vaultId) => path.join(tmpDir, vaultId),
+      ...opts,
+    });
+
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    servers.push({ server, wss });
+    return `127.0.0.1:${server.address().port}`;
+  }
+
+  // Resolves with "open" when the socket stays open, or the close code.
+  function outcome(hostPort, options) {
+    return new Promise((resolve) => {
+      const ws = new WebSocket(`ws://${hostPort}/ws?vault=vault-a`, options);
+
+      ws.on("error", () => resolve("error"));
+      ws.on("close", (code) => resolve(code));
+      ws.on("open", () =>
+        setTimeout(() => {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.close();
+            resolve("open");
+          }
+        }, 100),
+      );
+    });
+  }
+
+  beforeAll(async () => {
+    tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "ws-origin-"));
+    await fs.promises.mkdir(path.join(tmpDir, "vault-a"));
+  });
+
+  afterAll(async () => {
+    await watcher._reset();
+
+    for (const { server, wss } of servers) {
+      wss.close();
+      await new Promise((resolve) => server.close(resolve));
+    }
+
+    await fs.promises.rm(tmpDir, { recursive: true, force: true });
+  });
+
+  it("accepts the exact same origin when no allowlist is set", async () => {
+    const hostPort = await start();
+
+    expect(await outcome(hostPort, { origin: `http://${hostPort}` })).toBe(
+      "open",
+    );
+  });
+
+  it("refuses a cross origin and a missing origin when no allowlist is set", async () => {
+    const hostPort = await start({ originAllowlist: [] });
+
+    expect(await outcome(hostPort, { origin: "http://evil.example" })).toBe(
+      4003,
+    );
+    expect(await outcome(hostPort, {})).toBe(4003);
+  });
+
+  it("uses an explicit allowlist exactly, including for the same origin", async () => {
+    const hostPort = await start({
+      originAllowlist: ["https://notes.example.com"],
+    });
+
+    expect(
+      await outcome(hostPort, { origin: "https://notes.example.com" }),
+    ).toBe("open");
+    expect(await outcome(hostPort, { origin: `http://${hostPort}` })).toBe(
+      4003,
+    );
+  });
+});
+
 describe("host allowlist", () => {
   let server;
   let wss;
@@ -176,6 +291,7 @@ describe("host allowlist", () => {
     return new Promise((resolve, reject) => {
       const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?vault=vault-a`, {
         headers: { Host: host },
+        origin: `http://${host}`,
       });
 
       ws.on("open", () => resolve(ws));

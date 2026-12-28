@@ -32,6 +32,22 @@ afterAll(() => {
   fs.rmSync(VAULT_ROOT, { recursive: true, force: true });
 });
 
+describe("fail-closed proxy defaults", () => {
+  it("defaults the proxy to disabled with an empty allowlist", () => {
+    const settings = loadSettings();
+
+    expect(settings.DEFAULTS.proxyMode).toBe("disabled");
+    expect(settings.get("proxyMode")).toBe("disabled");
+    expect(settings.get("proxyAllowlist")).toEqual([]);
+  });
+
+  it("defaults WebSocket origins to none listed (exact same origin)", () => {
+    delete process.env.WS_ORIGINS;
+
+    expect(loadSettings().get("wsOrigins")).toEqual([]);
+  });
+});
+
 describe("allowedHosts", () => {
   it("is empty when ALLOWED_HOSTS is unset or blank", () => {
     expect(loadSettings().get("allowedHosts")).toEqual([]);
@@ -144,7 +160,7 @@ describe("hand-edited settings file", () => {
     const settings = loadSettings();
 
     expect(settings.get("trustedVaults")).toEqual([]);
-    expect(settings.get("proxyMode")).toBe("any");
+    expect(settings.get("proxyMode")).toBe("disabled");
     expect(settings.get("directFetchHosts")).toEqual(["kept.example"]);
   });
 
@@ -157,7 +173,7 @@ describe("hand-edited settings file", () => {
 
     const settings = loadSettings();
 
-    expect(settings.get("proxyMode")).toBe("any");
+    expect(settings.get("proxyMode")).toBe("disabled");
     expect(settings.get("tabTitle")).toBe("note-vault");
   });
 });

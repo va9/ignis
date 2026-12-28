@@ -47,13 +47,17 @@ services:
   ignis:
     image: nobbe/ignis:latest
     ports:
-      - "8080:8080"
+      # host loopback only; put an authenticating reverse proxy in front for other access
+      - "127.0.0.1:8080:8080"
     environment:
       # match these to your host user (run: id)
       - PUID=1000
       - PGID=1000
       # add any other host name or IP you open Ignis with, such as ignis.example.com
       - ALLOWED_HOSTS=localhost
+      # the container listens on all interfaces, so the exact origins you open are required
+      - BIND_ADDRESS=0.0.0.0
+      - WS_ORIGINS=http://localhost:8080
     volumes:
       - ./vaults:/vaults
       - ./data:/app/data
@@ -68,6 +72,8 @@ Save it as `docker-compose.yml`, then run `docker compose up -d` and open `http:
 
 > [!IMPORTANT]
 > Before exposing Ignis to other machines, put authentication in front of it and serve it over HTTPS. It has no built-in auth, so anyone who reaches an open instance can read and write the whole vault, and outside a secure context (HTTPS, or `localhost`) the browser disables features Ignis needs. See [Remote access](https://ignis.thiefling.com/docs/security/remote-access/) and [Authentication](https://ignis.thiefling.com/docs/security/authentication/).
+
+This fork fails closed. Without `BIND_ADDRESS` the server listens on `127.0.0.1` only. A non-loopback bind refuses to start without `WS_ORIGINS`, and an empty `WS_ORIGINS` accepts only the exact same origin. The outbound proxy is `disabled` until you enable an explicit host allowlist. Production safety mode (`IGNIS_SAFETY_MODE`, on by default) disables vault create, rename and remove, Headless Sync administration, server plugin administration, proxy widening and command execution, and moves every delete into `DATA_ROOT/quarantine`. Set `IGNIS_SAFETY_MODE=off` only on a development server.
 
 Full setup and configuration are in the [deploy guide](https://ignis.thiefling.com/docs/server/deploy/); the rest of the [documentation](https://ignis.thiefling.com/docs/) covers settings, security, and operations.
 

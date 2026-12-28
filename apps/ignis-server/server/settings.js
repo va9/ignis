@@ -12,9 +12,10 @@ const DEFAULTS = {
   inputCacheTtlMs: 5 * 60 * 1000,
   writeCoalesceMs: 0,
   maxBodyBytes: 50 * 1024 * 1024,
-  // "any" reaches any public host, "allowlist" restricts to proxyAllowlist, "disabled" blocks all proxying.
-  proxyMode: "any",
-  // Empty allows any public host.
+  // "disabled" blocks all proxying, "allowlist" reaches only the hosts in proxyAllowlist, "any"
+  // reaches any public host and works only with production safety mode off.
+  proxyMode: "disabled",
+  // Exact hostnames for "allowlist" mode. Empty reaches nothing.
   proxyAllowlist: [],
   // Hosts the browser fetches directly instead of through the proxy; they must send permissive CORS.
   directFetchHosts: [],

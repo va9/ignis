@@ -19,6 +19,9 @@ const require = createRequire(import.meta.url);
 const DATA_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), "signin-test-"));
 process.env.DATA_ROOT = DATA_ROOT;
 process.env.PROXY_ALLOW_PRIVATE_HOSTS = "127.0.0.1";
+// These tests exercise relay mechanics in proxyMode "any", which exists only with production
+// safety mode off. The fail-closed defaults are covered in proxy-defaults.routes.test.mjs.
+process.env.IGNIS_SAFETY_MODE = "off";
 
 const dns = require("dns");
 const settings = require("../settings");

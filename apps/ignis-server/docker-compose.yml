@@ -3,8 +3,15 @@ services:
     build:
       context: ../..
       dockerfile: apps/ignis-server/Dockerfile
+    # Published on the host loopback only. Put an authenticating reverse proxy in front of it
+    # for any other access.
     ports:
-      - "8082:8080"
+      - "127.0.0.1:8082:8080"
+    environment:
+      # Inside the container the server must listen on all interfaces to receive the published
+      # port. A non-loopback bind needs explicit WebSocket origins: the exact URLs you open.
+      - BIND_ADDRESS=0.0.0.0
+      - WS_ORIGINS=http://localhost:8082,http://127.0.0.1:8082
     volumes:
       - ./vaults:/vaults
       - ./data:/app/data

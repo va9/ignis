@@ -1,6 +1,7 @@
 const path = require("path");
 const fs = require("fs");
 const { toVaultRel, checkEnvName } = require("@ignis/server-core");
+const { readBindAddress } = require("./network-policy");
 
 const REPO_ROOT = path.join(__dirname, "..", "..", "..");
 
@@ -190,6 +191,8 @@ const childProcessEnabled = isChildProcessEnabled();
 
 module.exports = {
   port: process.env.PORT || 8080,
+  // Loopback unless BIND_ADDRESS is set; see network-policy.js for the startup checks.
+  bindAddress: readBindAddress(),
   vaultRoot,
   dataRoot,
   get vaults() {

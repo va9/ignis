@@ -6,6 +6,7 @@ import {
   beforeAll,
   afterAll,
   beforeEach,
+  onTestFinished,
 } from "vitest";
 import { createRequire } from "module";
 import path from "path";
@@ -172,6 +173,12 @@ describe("POST /api/settings and the bootstrap cache", () => {
 
   it("keeps the cache when only proxy and write settings change", async () => {
     const invalidateAll = vi.spyOn(bootstrapCache, "invalidateAll");
+
+    // Enabling the allowlist widens the proxy, which safety mode refuses; this test is about caching.
+    config.safetyMode = false;
+    onTestFinished(() => {
+      config.safetyMode = true;
+    });
 
     const res = await post({
       proxyMode: "allowlist",

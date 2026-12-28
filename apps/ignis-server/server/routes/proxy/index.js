@@ -1,6 +1,7 @@
 const { createRouter } = require("../../async-router");
 const { pipeline } = require("stream/promises");
 const settings = require("../../settings");
+const safetyMode = require("../../safety-mode");
 const { sanitizeError } = require("@ignis/server-core");
 const {
   signinCredentials,
@@ -40,7 +41,18 @@ const STREAM_HEADERS = {
 async function accessRefusal(url) {
   const proxyMode = settings.get("proxyMode");
 
-  if (proxyMode === "disabled") {
+  if (proxyMode === "any" && safetyMode.isOn()) {
+    return {
+      status: 403,
+      body: {
+        error:
+          "Ignis blocked the connection: proxy access to any public host is unavailable while production safety mode is on. Use the proxy host allowlist (Settings > Ignis > General > Security).",
+        code: "disabled",
+      },
+    };
+  }
+
+  if (proxyMode !== "any" && proxyMode !== "allowlist") {
     return {
       status: 403,
       body: {

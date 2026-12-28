@@ -315,7 +315,7 @@ function tabTitleField() {
 }
 
 function getProxyMode() {
-  return serverSettings.get().proxyMode || "any";
+  return serverSettings.get().proxyMode || "disabled";
 }
 
 // Proxy access mode plus the allowlist row, which only shows in "allowlist" mode.
@@ -325,9 +325,9 @@ function proxyAccessFields(tab) {
     desc: "Which external hosts Obsidian may reach through the server's CORS proxy.",
     render: (setting) => {
       setting.addDropdown((dd) => {
-        dd.addOption("any", "Any public host");
-        dd.addOption("allowlist", "Allowlist only");
         dd.addOption("disabled", "Disabled");
+        dd.addOption("allowlist", "Allowlist only");
+        dd.addOption("any", "Any public host (development only)");
         dd.setValue(getProxyMode());
 
         dd.onChange(async (value) => {

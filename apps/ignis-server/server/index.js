@@ -28,6 +28,7 @@ const {
 const obCli = require("./obsidian-account/ob-cli");
 const { broker, allowedBinaries } = require("./exec/broker");
 const pluginRoutes = require("./routes/plugins");
+const { assertStartupPolicy } = require("./network-policy");
 const { recoverJournal, setRecoveryPromise } = require("./idempotency");
 const { flushAll } = writeCoalescer;
 
@@ -58,6 +59,17 @@ obCli.init({
 });
 
 const REPO_ROOT = path.join(__dirname, "..", "..", "..");
+
+try {
+  assertStartupPolicy({
+    bindAddress: config.bindAddress,
+    wsOrigins: settings.get("wsOrigins"),
+  });
+} catch (e) {
+  // network-policy errors are deliberate operator messages.
+  console.error(`[ignis] ${e.message}`);
+  process.exit(1);
+}
 
 const ANSI_RED = "\x1b[31m";
 const ANSI_YELLOW = "\x1b[33m";
@@ -194,8 +206,14 @@ function warnChildProcessEnabled() {
   );
 }
 
-const server = app.listen(config.port, async () => {
-  console.log(`[ignis] Server running on http://localhost:${config.port}`);
+const server = app.listen(config.port, config.bindAddress, async () => {
+  const { address, port } = server.address();
+  const shownHost = address.includes(":") ? `[${address}]` : address;
+
+  console.log(`[ignis] Server running on http://${shownHost}:${port}`);
+  console.log(
+    `[ignis] WebSocket origins: ${settings.get("wsOrigins").join(", ") || "same origin only"}`,
+  );
   console.log(`[ignis] Vault root: ${config.vaultRoot}`);
   console.log(`[ignis] Vaults: ${Object.keys(config.vaults).join(", ")}`);
   console.log(

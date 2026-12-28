@@ -25,6 +25,12 @@ services:
     image: nobbe/ignis:latest
     # To build from source instead, comment out `image` and uncomment:
     # build: ../../
+    # Reachable only on the private compose network, through Caddy. No ports are published.
+    environment:
+      - BIND_ADDRESS=0.0.0.0
+      # The exact origin users open. Replace with your domain.
+      - WS_ORIGINS=https://ignis.example.com
+      - ALLOWED_HOSTS=ignis.example.com
     volumes:
       - ./vaults:/vaults
       - ./data:/app/data

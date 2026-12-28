@@ -2,9 +2,60 @@ const { WebSocketServer } = require("ws");
 const url = require("url");
 const watcher = require("./watcher");
 
-// Null / undefined / empty array means no Origin check.
+// A non-empty list is an exact Origin allowlist. Null / undefined / empty array means exact
+// same-origin: the browser's Origin must name the host the request was sent to.
 function toOriginSet(list) {
   return Array.isArray(list) && list.length > 0 ? new Set(list) : null;
+}
+
+function defaultPort(protocol) {
+  return protocol === "https:" ? "443" : "80";
+}
+
+// True when the Origin header is the exact http(s) origin of the Host header. A missing,
+// opaque ("null") or malformed Origin fails, so non-browser clients need an explicit allowlist.
+function isSameOrigin(origin, hostHeader) {
+  if (typeof origin !== "string" || typeof hostHeader !== "string") {
+    return false;
+  }
+
+  let source;
+  let target;
+
+  try {
+    source = new URL(origin);
+  } catch {
+    return false;
+  }
+
+  if (
+    (source.protocol !== "http:" && source.protocol !== "https:") ||
+    source.origin !== origin
+  ) {
+    return false;
+  }
+
+  try {
+    target = new URL(`${source.protocol}//${hostHeader.trim().toLowerCase()}`);
+  } catch {
+    return false;
+  }
+
+  if (
+    target.username ||
+    target.password ||
+    target.pathname !== "/" ||
+    target.search ||
+    target.hash
+  ) {
+    return false;
+  }
+
+  return (
+    source.hostname === target.hostname &&
+    (source.port || defaultPort(source.protocol)) ===
+      (target.port || defaultPort(source.protocol))
+  );
 }
 
 const HEARTBEAT_INTERVAL_MS = 30000;
@@ -145,13 +196,14 @@ function setupWebSocket(server, opts = {}) {
       return;
     }
 
-    if (originSet) {
-      const origin = req.headers.origin;
+    const origin = req.headers.origin;
+    const originAllowed = originSet
+      ? !!origin && originSet.has(origin)
+      : isSameOrigin(origin, req.headers.host);
 
-      if (!origin || !originSet.has(origin)) {
-        refuse(ws, 4003, "Origin not allowed");
-        return;
-      }
+    if (!originAllowed) {
+      refuse(ws, 4003, "Origin not allowed");
+      return;
     }
 
     const params = new url.URL(req.url, "http://localhost").searchParams;
@@ -274,4 +326,4 @@ function setupWebSocket(server, opts = {}) {
   return wss;
 }
 
-module.exports = { setupWebSocket, heartbeatSweep };
+module.exports = { setupWebSocket, heartbeatSweep, isSameOrigin };
