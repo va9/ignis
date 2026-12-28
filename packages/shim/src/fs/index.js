@@ -18,6 +18,7 @@ import { hasUnconfirmedWrite } from "./write-coalescer.js";
 import {
   hasFailedWrite,
   setRejectedWriteHandler,
+  setWriteSucceededHandler,
 } from "./write-durability.js";
 import { createRecoveryBuffer } from "./recovery-buffer.js";
 import { createRecoveryApi } from "./recovery-api.js";
@@ -63,6 +64,7 @@ const recovery = createRecoveryApi({
 });
 
 setRejectedWriteHandler(recovery.captureRejected);
+setWriteSucceededHandler(recovery.onWriteSucceeded);
 
 export const fsShim = {
   promises: fsPromises,

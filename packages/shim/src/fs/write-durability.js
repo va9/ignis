@@ -37,6 +37,13 @@ const stateSubs = new Set();
 const failureSubs = new Set();
 const failureChangeSubs = new Set();
 
+let writeSucceededHandler = null;
+
+// fn(path) runs when a tracked write of path lands on the server.
+export function setWriteSucceededHandler(fn) {
+  writeSucceededHandler = typeof fn === "function" ? fn : null;
+}
+
 export function setRejectedWriteHandler(fn) {
   rejectedWriteHandler = typeof fn === "function" ? fn : null;
 }
@@ -365,6 +372,12 @@ export function trackWrite(path, opts) {
       if (current && current.gen === gen) {
         discard(path);
         recompute();
+
+        try {
+          writeSucceededHandler?.(path);
+        } catch (e) {
+          console.error("[shim:fs] write-succeeded handler threw:", e);
+        }
       }
     },
 

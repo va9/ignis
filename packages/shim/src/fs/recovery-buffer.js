@@ -23,6 +23,11 @@ export function isConflictError(error) {
   return !!error && (CONFLICT_CODES.has(error.code) || error.status === 409);
 }
 
+// Codes stored on a buffered entry; ECONFLICT marks a 409 without a code.
+export function isConflictCode(code) {
+  return CONFLICT_CODES.has(code) || code === "ECONFLICT";
+}
+
 // Obsidian config files are machine-written state; only user content is buffered.
 export function isRecoverablePath(path) {
   const norm = String(path || "").replace(/^\/+/, "");
@@ -207,7 +212,7 @@ export function createRecoveryBuffer({
       text,
       bytes,
       encoding: encoding || "utf-8",
-      code: error?.code || "ECONFLICT",
+      code: error?.code || (isConflictError(error) ? "ECONFLICT" : "EWRITEFAILED"),
       expectedRevision: error?.expectedRevision ?? null,
       actualRevision: error?.actualRevision ?? null,
       rejectedAt: now(),

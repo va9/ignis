@@ -175,14 +175,49 @@ describe("capture of refused writes", () => {
     expect(recovery.list()).toEqual([]);
   });
 
-  it("ignores failures that are not conflicts", () => {
+  it("keeps text from a give-up that is not a conflict (disk full, read-only fs)", () => {
+    const entry = recovery.captureRejected("a.md", "typed on a full disk", "utf8", {
+      code: "ENOSPC",
+      status: 500,
+    });
+
+    expect(entry).toMatchObject({ path: "a.md", code: "ENOSPC" });
+    expect(recovery.list()).toHaveLength(1);
+    expect(recovery.list()[0].text).toBe("typed on a full disk");
+  });
+
+  it("labels a non-conflict give-up without a code as a write failure", () => {
+    recovery.captureRejected("a.md", "x", "utf8", { status: 503 });
+
+    expect(recovery.list()[0].code).toBe("EWRITEFAILED");
+  });
+
+  it("still ignores Obsidian config files", () => {
     expect(
-      recovery.captureRejected("a.md", "x", "utf8", {
-        code: "EIO",
-        status: 500,
+      recovery.captureRejected(".obsidian/workspace.json", "{}", "utf8", {
+        code: "EROFS",
       }),
     ).toBeNull();
-    expect(recovery.list()).toEqual([]);
+  });
+
+  it("drops a non-conflict entry once a later write of the same note lands", () => {
+    recovery.captureRejected("a.md", "x", "utf8", { code: "EROFS" });
+    recovery.captureRejected("b.md", "y", "utf8", { code: "EROFS" });
+
+    recovery.onWriteSucceeded("a.md");
+
+    expect(recovery.list().map((e) => e.path)).toEqual(["b.md"]);
+  });
+
+  it("keeps a conflict entry when a later write of the same note lands", () => {
+    recovery.captureRejected("a.md", "stale", "utf8", {
+      code: "ESTALE",
+      status: 409,
+    });
+
+    recovery.onWriteSucceeded("a.md");
+
+    expect(recovery.list()).toHaveLength(1);
   });
 });
 

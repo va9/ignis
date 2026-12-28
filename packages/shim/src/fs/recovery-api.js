@@ -4,7 +4,7 @@
 
 import { confirmSentOp, forgetSentOp, markSentOp } from "./echo-guard.js";
 import { createMutationId } from "./mutation-id.js";
-import { conflictCopyPath, isConflictError } from "./recovery-buffer.js";
+import { conflictCopyPath, isConflictCode } from "./recovery-buffer.js";
 import { utf8ByteLength } from "../util/utf8.js";
 
 const MAX_NAME_ATTEMPTS = 20;
@@ -86,12 +86,10 @@ export function createRecoveryApi({
     throw error;
   }
 
-  // Wired to write-durability's give-up hook; only server refusals are kept.
+  // Wired to write-durability's give-up hook. Every give-up is kept, not only conflicts: after
+  // ENOSPC, EROFS, EACCES or exhausted retries the open editor is the only other copy, and a
+  // reload would lose it.
   function captureRejected(path, data, encoding, error) {
-    if (!isConflictError(error)) {
-      return null;
-    }
-
     return buffer.capture({
       vaultId: currentVaultId(),
       path,
@@ -101,8 +99,20 @@ export function createRecoveryApi({
     });
   }
 
+  // A later write of the same path landed (Retry worked, or the user saved again), so text
+  // kept after a non-conflict failure is on the server now. Conflict entries stay: their text
+  // never reached the note.
+  function onWriteSucceeded(path) {
+    for (const entry of buffer.list(currentVaultId())) {
+      if (entry.path === path && !isConflictCode(entry.code)) {
+        buffer.remove(entry.id);
+      }
+    }
+  }
+
   return {
     captureRejected,
+    onWriteSucceeded,
     saveConflictCopy,
     ready: () => buffer.ready(),
     list: () => buffer.list(currentVaultId()),

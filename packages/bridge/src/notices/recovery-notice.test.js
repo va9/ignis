@@ -186,6 +186,44 @@ describe("recovery notice", () => {
     expect(recovery.ready).toHaveBeenCalled();
   });
 
+  it("says the note changed on the server for a conflict", () => {
+    const recovery = fakeRecovery();
+    initRecoveryNotice({ recovery });
+
+    recovery.capture({ ...entry, code: "ESTALE" });
+
+    expect(notices[0].message.children[0].textContent).toContain(
+      "changed on the server",
+    );
+  });
+
+  it("names the error for a write that failed without a conflict", () => {
+    const recovery = fakeRecovery();
+    initRecoveryNotice({ recovery });
+
+    recovery.capture({ ...entry, code: "ENOSPC" });
+
+    const text = notices[0].message.children[0].textContent;
+    expect(text).toContain("could not be saved (ENOSPC)");
+    expect(text).not.toContain("changed on the server");
+  });
+
+  it("closes the notice when its entry is removed elsewhere", () => {
+    const recovery = fakeRecovery();
+    let changed = null;
+    recovery.onChange = (fn) => {
+      changed = fn;
+      return () => {};
+    };
+    initRecoveryNotice({ recovery });
+
+    recovery.capture({ ...entry, code: "EROFS" });
+    recovery.store.delete(entry.id);
+    changed();
+
+    expect(notices[0].hidden).toBe(true);
+  });
+
   it("hides open notices on unload", () => {
     const recovery = fakeRecovery();
     const dispose = initRecoveryNotice({ recovery });

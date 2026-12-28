@@ -4,6 +4,13 @@ import { writeToClipboard } from "../file-actions.js";
 // Shows one persistent Notice per refused write. The server note stays unchanged;
 // the user's text lives in the shim's recovery buffer until they act on it.
 
+const CONFLICT_CODES = new Set([
+  "ESTALE",
+  "EEXIST",
+  "EIDEMPOTENCYCONFLICT",
+  "ECONFLICT",
+]);
+
 function baseName(path) {
   const slash = path.lastIndexOf("/");
 
@@ -69,9 +76,11 @@ export function initRecoveryNotice({
     const frag = document.createDocumentFragment();
     const text = document.createElement("div");
 
-    text.textContent =
-      `Ignis: "${entry.path}" changed on the server, so your edit was not saved. ` +
-      "The server copy is unchanged. Your text is kept in this browser.";
+    text.textContent = CONFLICT_CODES.has(entry.code || "ECONFLICT")
+      ? `Ignis: "${entry.path}" changed on the server, so your edit was not saved. ` +
+        "The server copy is unchanged. Your text is kept in this browser."
+      : `Ignis: "${entry.path}" could not be saved (${entry.code}). ` +
+        "The server copy is unchanged. Your text is kept in this browser.";
     frag.appendChild(text);
 
     const actions = document.createElement("div");
@@ -130,6 +139,16 @@ export function initRecoveryNotice({
 
   const unsubCapture = recovery.onCapture(show);
 
+  // An entry removed elsewhere (a later save of the same note landed) closes its notice.
+  const unsubChange =
+    recovery.onChange?.(() => {
+      for (const id of Array.from(notices.keys())) {
+        if (!recovery.get(id)) {
+          close(id);
+        }
+      }
+    }) || (() => {});
+
   // Text kept from an earlier session (for example, before a reload) is offered again.
   Promise.resolve(recovery.ready())
     .then(() => {
@@ -141,6 +160,7 @@ export function initRecoveryNotice({
 
   return () => {
     unsubCapture();
+    unsubChange();
 
     for (const id of Array.from(notices.keys())) {
       close(id);
