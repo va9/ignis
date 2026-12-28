@@ -16,6 +16,9 @@ let transport = null;
 let listenersBound = false;
 let silentByDefault = false;
 
+// Called with (path, data, encoding, error) when a write is given up; the recovery buffer keeps refused text.
+let rejectedWriteHandler = null;
+
 // Retries reuse the same per-path serializer as fresh writes, so a stale retry cannot clobber a newer write.
 let serialize = (path, run) => run();
 
@@ -33,6 +36,26 @@ let state = "clean";
 const stateSubs = new Set();
 const failureSubs = new Set();
 const failureChangeSubs = new Set();
+
+export function setRejectedWriteHandler(fn) {
+  rejectedWriteHandler = typeof fn === "function" ? fn : null;
+}
+
+export function reportRejectedWrite(path, data, encoding, error) {
+  if (!rejectedWriteHandler || data === undefined || data === null) {
+    return;
+  }
+
+  try {
+    rejectedWriteHandler(path, data, encoding, error);
+  } catch (e) {
+    console.error("[shim:fs] rejected-write handler threw:", e);
+  }
+}
+
+function reportRejected(path, entry) {
+  reportRejectedWrite(path, entry.data, entry.encoding, entry.error);
+}
 
 export function setSilentByDefault(on) {
   silentByDefault = !!on;
@@ -279,6 +302,9 @@ function attempt(path, gen, schedule = serialize) {
 }
 
 function giveUp(path, entry) {
+  // Capture before any discard, so a silent write's text is kept too.
+  reportRejected(path, entry);
+
   if (entry.silent) {
     console.error("[shim:fs] write durability gave up (silent):", path);
     discard(path);
@@ -551,6 +577,7 @@ export function _reset() {
   state = "clean";
   genCounter = 0;
   silentByDefault = false;
+  rejectedWriteHandler = null;
   serialize = (path, run) => run();
   stateSubs.clear();
   failureSubs.clear();

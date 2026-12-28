@@ -35,16 +35,20 @@ import {
 window.__ignis = { version: __IGNIS_VERSION__, build: __IGNIS_BUILD__ };
 window.__ignis_registerUI = registerUI;
 
-installIgnisApi(wsClient, {
-  getState,
-  onStateChange,
-  onFailure,
-  onFailureChange,
-  listPending,
-  listFailed,
-  retryAll,
-  getDetail,
-});
+installIgnisApi(
+  wsClient,
+  {
+    getState,
+    onStateChange,
+    onFailure,
+    onFailureChange,
+    listPending,
+    listFailed,
+    retryAll,
+    getDetail,
+  },
+  fsShim._recovery,
+);
 
 const BRIDGE_MANIFEST = {
   id: "ignis-bridge",

@@ -20,12 +20,48 @@ import {
 } from "./transforms.js";
 import { hasVirtualFile, getVirtualFile } from "./virtual-files.js";
 import { realpathSync } from "./realpath.js";
-import { initWriteDurability } from "./write-durability.js";
+import {
+  initWriteDurability,
+  reportRejectedWrite,
+} from "./write-durability.js";
 import { createUtimes } from "./utimes.js";
 import { createMutations } from "./mutations.js";
 import { utf8ByteLength } from "../util/utf8.js";
 import { createReadAhead } from "./read-ahead.js";
 import { isTextPath } from "./indexer-prefetch.js";
+
+function hasLocalText(data) {
+  if (typeof data === "string") {
+    return data.length > 0;
+  }
+
+  return !!data && (data.byteLength || 0) > 0;
+}
+
+function sameContent(local, server) {
+  if (typeof local === "string" && typeof server === "string") {
+    return local === server;
+  }
+
+  const encode = (value) =>
+    typeof value === "string"
+      ? new TextEncoder().encode(value)
+      : new Uint8Array(value.buffer || value, value.byteOffset || 0, value.byteLength);
+  const a = encode(local);
+  const b = encode(server);
+
+  if (a.byteLength !== b.byteLength) {
+    return false;
+  }
+
+  for (let i = 0; i < a.byteLength; i++) {
+    if (a[i] !== b[i]) {
+      return false;
+    }
+  }
+
+  return true;
+}
 
 export function createFsPromises(
   metadataCache,
@@ -47,6 +83,15 @@ export function createFsPromises(
 
         if (before.revision !== after.revision) {
           continue;
+        }
+
+        // The refused create may hold text the user typed; keep it if it differs from the server copy.
+        if (hasLocalText(data) && !sameContent(data, content)) {
+          const refused = new Error(`EEXIST: file already exists '${path}'`);
+
+          refused.code = "EEXIST";
+          refused.actualRevision = after.revision;
+          reportRejectedWrite(path, data, encoding, refused);
         }
 
         contentCache.set(path, content);

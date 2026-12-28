@@ -15,7 +15,12 @@ import {
   resolvePath,
 } from "./transforms.js";
 import { hasUnconfirmedWrite } from "./write-coalescer.js";
-import { hasFailedWrite } from "./write-durability.js";
+import {
+  hasFailedWrite,
+  setRejectedWriteHandler,
+} from "./write-durability.js";
+import { createRecoveryBuffer } from "./recovery-buffer.js";
+import { createRecoveryApi } from "./recovery-api.js";
 import { wsClient } from "../ws-client.js";
 
 const metadataCache = new MetadataCache();
@@ -45,6 +50,19 @@ const watcherClient = createWatcherClient(
 );
 const fdOps = createFdOps(metadataCache, contentCache, transport);
 const fsCallbacks = createFsCallbacks(fsPromises);
+
+// Refused text survives in a browser-local buffer; the server note is never touched.
+const recovery = createRecoveryApi({
+  buffer: createRecoveryBuffer(),
+  transport,
+  metadataCache,
+  contentCache,
+  fsWatch,
+  currentVaultId: () =>
+    (typeof window !== "undefined" && window.__currentVaultId) || "",
+});
+
+setRejectedWriteHandler(recovery.captureRejected);
 
 export const fsShim = {
   promises: fsPromises,
@@ -90,6 +108,7 @@ export const fsShim = {
     contentCache.invalidate(resolvePath(path));
   },
 
+  _recovery: recovery,
   _metadataCache: metadataCache,
   _contentCache: contentCache,
   _watcherClient: watcherClient,

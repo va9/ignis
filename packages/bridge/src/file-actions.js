@@ -141,4 +141,9 @@ function addFolderMenuItems(menu, folder, app) {
   });
 }
 
-export { showFilePicker, addFileMenuItems, addFolderMenuItems };
+export {
+  showFilePicker,
+  addFileMenuItems,
+  addFolderMenuItems,
+  writeToClipboard,
+};

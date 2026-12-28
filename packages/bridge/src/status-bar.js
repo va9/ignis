@@ -60,10 +60,16 @@ function initStatusBar(plugin) {
       failureNotice.hide();
     }
 
+    const conflict = error?.code === "ESTALE";
+
+    // The recovery notice owns refused writes; it offers Copy, Download and a conflict copy.
+    if (conflict && window.__ignis.recovery) {
+      return;
+    }
+
     const frag = document.createDocumentFragment();
 
     const text = document.createElement("div");
-    const conflict = error?.code === "ESTALE";
 
     text.textContent = conflict
       ? "Ignis: This note changed on the server. Your stale change was not saved. Reload to use the current version."

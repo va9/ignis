@@ -19,6 +19,7 @@ import { registerCommands } from "./commands/index.js";
 import { initInsecureApiNotice } from "./notices/insecure-api-notice.js";
 import { initProxyBlockNotice } from "./notices/proxy-block-notice.js";
 import { initWriteGiveupNotice } from "./notices/write-giveup-notice.js";
+import { initRecoveryNotice } from "./notices/recovery-notice.js";
 import { initImageRetry } from "./image-retry.js";
 import { installReadingLock } from "./reading-lock.js";
 import { installTabTitle } from "./tab-title.js";
@@ -43,6 +44,7 @@ class IgnisBridgePlugin extends Plugin {
     this._insecureApiUnsub = initInsecureApiNotice();
     this._proxyBlockUnsub = initProxyBlockNotice(this.app);
     this._imageRetryUnsub = initImageRetry();
+    this._recoveryNoticeUnsub = initRecoveryNotice();
 
     const flags = window.__ignis.flags || {};
 
@@ -102,6 +104,10 @@ class IgnisBridgePlugin extends Plugin {
 
     if (this._imageRetryUnsub) {
       this._imageRetryUnsub();
+    }
+
+    if (this._recoveryNoticeUnsub) {
+      this._recoveryNoticeUnsub();
     }
 
     if (this._pluginTogglesUnsub) {
