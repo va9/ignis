@@ -14,7 +14,9 @@ import {
 import { isPathInSubtree, normalize } from "../util/path.js";
 
 const RESYNC_DEBOUNCE_MS = 1000;
-const MAX_FOLLOW_UP_RESYNCS = 3;
+const MAX_FOLLOW_UP_RESYNCS = 8;
+// Follow-ups back off so a tab that keeps writing does not fetch the full tree every second.
+const MAX_FOLLOW_UP_DELAY_MS = 30000;
 const METADATA_CHANNEL = "metadata";
 
 function parentDir(path) {
@@ -135,7 +137,18 @@ export function createWatcherClient(
   function handleDeleted(msg) {
     const { path } = msg;
 
-    if (!path || hasLocalChange(path)) {
+    if (!path) {
+      return false;
+    }
+
+    if (hasLocalChange(path)) {
+      // A delete that races a local write to a path this browser still lists (a stale tab
+      // saving as it wakes) is skipped now and must be fetched again once the write settles;
+      // otherwise the deleted or renamed-away path stays in the tree for good.
+      if (metadataCache.has(path)) {
+        deleteSkipped();
+      }
+
       return false;
     }
 
@@ -185,9 +198,24 @@ export function createWatcherClient(
   wsClient.subscribe("deleted", fromSocket(handleDeleted));
 
   let treeEtag = null;
-  // True while the last reconcile was partial; the held etag must not be replaced by an
-  // announcement, or the missing deletes would never be fetched.
+  // True while the cache may be missing a server delete (partial reconcile or a skipped delete
+  // event). The next resync then fetches the full tree, and an announcement cannot hide it.
   let treeIncomplete = false;
+  let skippedDuringReconcile = false;
+  let reconciling = false;
+  let resyncTimer = null;
+  let followUpResyncs = 0;
+
+  function deleteSkipped() {
+    if (reconciling) {
+      skippedDuringReconcile = true;
+      return;
+    }
+
+    treeIncomplete = true;
+    followUpResyncs = 0;
+    scheduleResync();
+  }
 
   function setTreeEtag(etag) {
     treeEtag = etag;
@@ -265,9 +293,14 @@ export function createWatcherClient(
     let result;
 
     try {
-      result = await transport.fetchTree(treeEtag);
+      result = await transport.fetchTree(treeIncomplete ? null : treeEtag);
     } catch (e) {
       console.warn("[shim:fs] tree resync failed:", e);
+
+      if (treeIncomplete) {
+        scheduleFollowUp();
+      }
+
       return;
     }
 
@@ -277,16 +310,24 @@ export function createWatcherClient(
 
     const cacheUnchanged =
       appliedEvents === appliedBefore && sentOpCount() === sentOpsBefore;
-    const skippedEntry = reconcile(
-      result.tree,
-      cacheUnchanged,
-      markedSince(sentOpsBefore),
-    );
+    skippedDuringReconcile = false;
+    reconciling = true;
+    let skippedEntry;
+
+    try {
+      skippedEntry = reconcile(
+        result.tree,
+        cacheUnchanged,
+        markedSince(sentOpsBefore),
+      );
+    } finally {
+      reconciling = false;
+    }
 
     // Only update etag on complete reconcile. A reconcile that skipped its delete pass is
     // incomplete too: adopting the etag would make every later resync a 304, so a path deleted
     // or renamed away while this browser was offline would stay in the cache for good.
-    treeIncomplete = skippedEntry || !cacheUnchanged;
+    treeIncomplete = skippedEntry || !cacheUnchanged || skippedDuringReconcile;
 
     if (!treeIncomplete) {
       treeEtag = result.etag;
@@ -294,17 +335,26 @@ export function createWatcherClient(
       return;
     }
 
-    if (followUpResyncs < MAX_FOLLOW_UP_RESYNCS) {
-      followUpResyncs += 1;
-      scheduleResync();
+    scheduleFollowUp();
+  }
+
+  function scheduleFollowUp() {
+    if (followUpResyncs >= MAX_FOLLOW_UP_RESYNCS) {
+      return;
     }
+
+    followUpResyncs += 1;
+    scheduleResync(
+      Math.min(
+        RESYNC_DEBOUNCE_MS * 2 ** (followUpResyncs - 1),
+        MAX_FOLLOW_UP_DELAY_MS,
+      ),
+    );
   }
 
   // Coalesce a burst of opens into a single resync once the socket settles.
-  let resyncTimer = null;
-  let followUpResyncs = 0;
 
-  function scheduleResync() {
+  function scheduleResync(delay = RESYNC_DEBOUNCE_MS) {
     if (resyncTimer) {
       clearTimeout(resyncTimer);
     }
@@ -312,15 +362,16 @@ export function createWatcherClient(
     resyncTimer = setTimeout(() => {
       resyncTimer = null;
       resync();
-    }, RESYNC_DEBOUNCE_MS);
+    }, delay);
   }
 
-  wsClient.onOpen(scheduleResync);
+  wsClient.onOpen(() => scheduleResync());
 
   const metadataChannel = wsClient.channel(METADATA_CHANNEL);
 
   metadataChannel.subscribe("revision", (msg) => {
     if (treeIncomplete) {
+      followUpResyncs = 0;
       scheduleResync();
       return;
     }

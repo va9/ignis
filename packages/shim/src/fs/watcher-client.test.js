@@ -596,6 +596,78 @@ describe("watcher-client resync after a skipped delete pass", () => {
   });
 });
 
+describe("watcher-client delete event skipped during a local write", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    forgetSentOps();
+    resetCoalescer();
+    resetDurability();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const eventHandlerOf = (d, type) =>
+    d.wsClient.subscribe.mock.calls.find((c) => c[0] === type)[1];
+
+  // The socket stays open across a tab freeze, so the deletes arrive at wake while the stale
+  // tab is saving the same notes. No socket reopen follows, so no open-triggered resync either.
+  it("fetches the full tree once the write settles and drops the deleted path", async () => {
+    const d = makeDeps();
+
+    d.client.setTreeEtag('"held"');
+    d.store.set("delete-me.md", { type: "file", size: 1, mtime: 1 });
+    d.store.set("keep.md", { type: "file", size: 1, mtime: 1 });
+    d.transport.fetchTree.mockResolvedValue({
+      tree: { "keep.md": { type: "file", size: 1, mtime: 1, ctime: 1 } },
+      etag: '"after"',
+    });
+
+    markSentOp("delete-me.md");
+    eventHandlerOf(d, "deleted")({ path: "delete-me.md" });
+
+    expect(d.store.has("delete-me.md")).toBe(true);
+
+    // The write's echo window passes, then the scheduled resync runs.
+    await vi.advanceTimersByTimeAsync(2000);
+
+    expect(d.transport.fetchTree).toHaveBeenCalledWith(null);
+    expect(d.store.has("delete-me.md")).toBe(false);
+    expect(d.fsWatch._dispatch).toHaveBeenCalledWith("deleted", "delete-me.md");
+  });
+
+  it("does not resync for a skipped delete of a path it never listed", async () => {
+    const d = makeDeps();
+
+    markSentOp("unknown.md");
+    eventHandlerOf(d, "deleted")({ path: "unknown.md" });
+    await vi.advanceTimersByTimeAsync(5000);
+
+    expect(d.transport.fetchTree).not.toHaveBeenCalled();
+  });
+
+  it("retries a failed full-tree fetch while a delete is outstanding", async () => {
+    const d = makeDeps();
+
+    d.store.set("delete-me.md", { type: "file", size: 1, mtime: 1 });
+    d.transport.fetchTree
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValue({ tree: {}, etag: '"after"' });
+
+    markSentOp("delete-me.md");
+    eventHandlerOf(d, "deleted")({ path: "delete-me.md" });
+
+    await vi.advanceTimersByTimeAsync(1100);
+    expect(d.transport.fetchTree).toHaveBeenCalledTimes(1);
+    expect(d.store.has("delete-me.md")).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(d.transport.fetchTree).toHaveBeenCalledTimes(2);
+    expect(d.store.has("delete-me.md")).toBe(false);
+  });
+});
+
 describe("watcher-client directory deletes", () => {
   const seeded = () => {
     const cache = new MetadataCache();
