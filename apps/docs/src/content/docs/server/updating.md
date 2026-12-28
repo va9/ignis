@@ -12,10 +12,10 @@ docker compose pull
 docker compose up -d
 ```
 
-Your vaults, data, and settings are untouched. If the new image pins a different Obsidian version, the container will download the new version on startup. For an offline install using `OBSIDIAN_PACKAGE`, replace the package with the pinned version in the new image, or newer, before updating. The [Changelog](/docs/changelog/) lists what each release includes.
+Your vaults, data, and settings are untouched. If the new image pins a different Obsidian version, that version is already inside the image. The [Changelog](/docs/changelog/) lists what each release includes.
 
 ## Obsidian version
 
 Each Ignis release pins a known-good Obsidian version, since an Obsidian release can include changes that break the shim. Updating Ignis moves you to the version pinned by that release.
 
-To try a newer Obsidian before the shim has been updated, set `OBSIDIAN_VERSION` in the compose environment. It is downloaded on the next start, with no guarantee that Ignis will run correctly.
+To try a newer Obsidian before the shim has been updated, build the image with the `OBSIDIAN_VERSION` and `OBSIDIAN_SHA256` build arguments, taking the checksum from the official obsidianmd release. There is no guarantee that Ignis will run correctly.

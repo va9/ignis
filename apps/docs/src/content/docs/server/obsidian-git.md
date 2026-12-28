@@ -61,7 +61,7 @@ ssh-keygen -t ed25519 -N "" -f git-ssh/id_ed25519
 ssh-keyscan github.com > git-ssh/known_hosts
 ```
 
-The folder and the key must be owned by the `PUID` user, and the key must not be readable by anyone else, otherwise `ssh` refuses to use it. Add the public key, `git-ssh/id_ed25519.pub`, to your account on the git host.
+The folder and the key must be owned by the container `user:` UID, and the key must not be readable by anyone else, otherwise `ssh` refuses to use it. Add the public key, `git-ssh/id_ed25519.pub`, to your account on the git host.
 
 Then mount the folder into the container and tell git to use the key and `known_hosts` file in it, by adding these lines to your compose file:
 
@@ -90,7 +90,7 @@ Obsidian Git's "Clone an existing remote repo" command does not currently work i
 git clone git@github.com:<user>/<repo>.git "vaults/My Vault"
 ```
 
-For an HTTPS remote, clone with the URL that includes the token, so that Obsidian Git uses the same URL. The repository folder must be owned by the `PUID` user, since git refuses to work in a repository that belongs to someone else.
+For an HTTPS remote, clone with the URL that includes the token, so that Obsidian Git uses the same URL. The repository folder must be owned by the container `user:` UID, since git refuses to work in a repository that belongs to someone else.
 
 To put an existing vault under version control instead, run "Git: Initialize a new repo" from the command palette in Obsidian once Ignis is running.
 
@@ -129,6 +129,6 @@ docker compose up -d
 
 If a git command fails with a permission error (`EACCES`), Obsidian Git has set an environment variable that is not allowed. The browser console (F12) names the variable. Add it to `EXPERIMENTAL_UNSAFE_CHILD_PROCESS_ALLOWED_ENV` and restart the container.
 
-If git reports `dubious ownership`, the vault folder is owned by a different user than the one Ignis runs as. Change the owner of the folder to the `PUID` user.
+If git reports `dubious ownership`, the vault folder is owned by a different user than the one Ignis runs as. Change the owner of the folder to the container `user:` UID.
 
 If git reports `could not read Username` or `Host key verification failed`, it tried to prompt for something. Check that the token is in the remote URL, or that the key and the `known_hosts` entry are in place.

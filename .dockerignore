@@ -11,3 +11,6 @@ data
 tmp
 **/dist
 apps/ignis-server/server/build-info.json
+apps/docs
+*.md
+!LICENSE

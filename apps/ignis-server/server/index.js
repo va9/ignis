@@ -29,8 +29,11 @@ const obCli = require("./obsidian-account/ob-cli");
 const { broker, allowedBinaries } = require("./exec/broker");
 const pluginRoutes = require("./routes/plugins");
 const { assertStartupPolicy } = require("./network-policy");
+const { createHealthHandler } = require("./health");
 const { recoverJournal, setRecoveryPromise } = require("./idempotency");
 const { flushAll } = writeCoalescer;
+
+let journalRecovered = false;
 
 // Finalize or abort mutations a crash interrupted. Mutation routes wait for this pass.
 setRecoveryPromise(
@@ -46,7 +49,9 @@ setRecoveryPromise(
       }
     },
     (e) => console.error("[journal] Recovery pass failed:", e.message),
-  ),
+  ).finally(() => {
+    journalRecovered = true;
+  }),
 );
 
 writeCoalescer.configure({ writeCoalesceMs: settings.get("writeCoalesceMs") });
@@ -77,6 +82,15 @@ const ANSI_GREEN = "\x1b[32m";
 const ANSI_RESET = "\x1b[0m";
 
 const app = express();
+
+// Before the host guard and logger: the container HEALTHCHECK probes 127.0.0.1 every 30 s.
+app.get(
+  "/healthz",
+  createHealthHandler({
+    assetsPath: config.obsidianAssetsPath,
+    isReady: () => journalRecovered,
+  }),
+);
 
 app.use(bodyLimits());
 app.use(compression());

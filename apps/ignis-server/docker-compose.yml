@@ -12,11 +12,19 @@ services:
       # port. A non-loopback bind needs explicit WebSocket origins: the exact URLs you open.
       - BIND_ADDRESS=0.0.0.0
       - WS_ORIGINS=http://localhost:8082,http://127.0.0.1:8082
+      - ALLOWED_HOSTS=localhost,127.0.0.1
+    # The image runs as the unprivileged node user (1000:1000) and needs no root at startup.
+    # The mounted ./vaults and ./data must be writable by that UID/GID (or set `user:` to the
+    # host owner of those folders).
+    user: "1000:1000"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
     volumes:
       - ./vaults:/vaults
       - ./data:/app/data
-      - obsidian-app:/app/obsidian-app
     restart: unless-stopped
-
-volumes:
-  obsidian-app:

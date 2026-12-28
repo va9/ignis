@@ -49,10 +49,16 @@ services:
     ports:
       # host loopback only; put an authenticating reverse proxy in front for other access
       - "127.0.0.1:8080:8080"
+    # unprivileged, read-only container; ./vaults and ./data must be writable by this UID:GID (run: id)
+    user: "1000:1000"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
     environment:
-      # match these to your host user (run: id)
-      - PUID=1000
-      - PGID=1000
       # add any other host name or IP you open Ignis with, such as ignis.example.com
       - ALLOWED_HOSTS=localhost
       # the container listens on all interfaces, so the exact origins you open are required
@@ -61,14 +67,10 @@ services:
     volumes:
       - ./vaults:/vaults
       - ./data:/app/data
-      - obsidian-app:/app/obsidian-app
     restart: unless-stopped
-
-volumes:
-  obsidian-app:
 ```
 
-Save it as `docker-compose.yml`, then run `docker compose up -d` and open `http://localhost:8080`. The first start pulls Obsidian from its official source, so give it a minute or two. With no vaults yet, Ignis opens the vault manager to create your first one.
+Save it as `docker-compose.yml`, then run `docker compose up -d` and open `http://localhost:8080`. This fork bakes Obsidian into the image at build time and verifies its pinned SHA-256, so the first start needs no download. With no vaults yet, Ignis opens the vault manager to create your first one.
 
 > [!IMPORTANT]
 > Before exposing Ignis to other machines, put authentication in front of it and serve it over HTTPS. It has no built-in auth, so anyone who reaches an open instance can read and write the whole vault, and outside a secure context (HTTPS, or `localhost`) the browser disables features Ignis needs. See [Remote access](https://ignis.thiefling.com/docs/security/remote-access/) and [Authentication](https://ignis.thiefling.com/docs/security/authentication/).

@@ -17,15 +17,13 @@ Configure the server through environment variables, set in the `environment:` bl
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `OBSIDIAN_VERSION` | unset | Run a different Obsidian version than the version pinned by Ignis. Only newer versions are allowed, with no guarantee that Ignis works with them. |
-| `OBSIDIAN_PACKAGE` | unset | Path to a pre-placed Obsidian package (`.deb`, `.asar.gz`, or `.asar`) to unpack instead of downloading, for offline installs. The package must be the version pinned by Ignis or newer. |
+| `OBSIDIAN_ASSETS_PATH` | `/app/obsidian-app` | Unpacked Obsidian app served to the browser. The image bakes in the pinned version at build time and verifies its SHA-256; there is no runtime download. Build arguments `OBSIDIAN_VERSION` and `OBSIDIAN_SHA256` select another version. |
 
 ## File ownership
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `PUID` | `1000` | User ID that owns the files Ignis writes. |
-| `PGID` | `1000` | Group ID that owns the files Ignis writes. |
+| compose `user:` | `1000:1000` | UID:GID the container runs as. `PUID`/`PGID` are no longer read; the container never starts as root. |
 
 ## Networking and security
 

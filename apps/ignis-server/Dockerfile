@@ -1,7 +1,16 @@
-# Build stage.
-# Runs from the repo root as build context so workspace symlinks resolve.
-# Copies workspace package.jsons first for cache-friendly npm ci.
-FROM node:22.23.4-slim AS build
+# Hardened Ignis image.
+# - Base pinned by digest: node:22.23.5-alpine3.25
+#   sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e0374ff2583319a4af2e46e05e694
+# - Obsidian is downloaded and verified at build time, never at startup.
+# - The runtime stage installs only the server's production lockfile (apps/ignis-server/runtime).
+# - The final image runs as the unprivileged `node` user (1000:1000) and needs no root at startup,
+#   so it works with a read-only root filesystem and all capabilities dropped.
+# Build from the repo root: docker build -f apps/ignis-server/Dockerfile .
+
+ARG NODE_IMAGE=node:22.23.5-alpine3.25@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e0374ff2583319a4af2e46e05e694
+
+# ---- build: shim, UI, bundled Obsidian plugins, and the verified Obsidian app ----
+FROM ${NODE_IMAGE} AS build
 
 WORKDIR /app
 
@@ -13,7 +22,7 @@ COPY packages/bridge/package.json ./packages/bridge/
 COPY packages/server-core/package.json ./packages/server-core/
 COPY apps/ignis-server/package.json ./apps/ignis-server/
 
-RUN npm ci --ignore-scripts
+RUN npm ci --ignore-scripts --no-audit --no-fund
 
 COPY build.js ./
 COPY packages/ ./packages/
@@ -22,53 +31,76 @@ COPY apps/ignis-server/ ./apps/ignis-server/
 ARG IGNIS_BUILD
 RUN IGNIS_BUILD=${IGNIS_BUILD} npm run build
 
-# Production image. No Obsidian code included.
-# On first run, the entrypoint downloads Obsidian.
-FROM node:22.23.4-slim
+# Obsidian 1.15.1 app bundle (obsidian-1.15.1.asar.gz).
+# SHA-256 source, official obsidianmd channels only:
+#   1. GitHub release asset digest for obsidianmd/obsidian-releases tag v1.15.1
+#      (https://api.github.com/repos/obsidianmd/obsidian-releases/releases/tags/v1.15.1).
+#   2. obsidianmd/obsidian-releases desktop-releases.json at commit
+#      6ccc67474a7817829002c327848af92e8102d782 ("Update public to v1.15.1"),
+#      "hash": "P2gIwUIEBjNJ1aelm58vY3lYBj+oXu6+dn4T4G0xTA8=" (base64 of the same digest).
+# Both agree. fetch-obsidian.mjs exits non-zero on any mismatch, which fails the build.
+ARG OBSIDIAN_VERSION=1.15.1
+ARG OBSIDIAN_SHA256=3f6808c14204063349d5a7a59b9f2f637958063fa85eeebe767e13e06d314c0f
+RUN node apps/ignis-server/scripts/fetch-obsidian.mjs \
+  "${OBSIDIAN_VERSION}" "${OBSIDIAN_SHA256}" /out/obsidian-app
 
-LABEL com.thiefling.ignis.obsidian-version="1.15.1"
+# ---- deps: server-only production install ----
+FROM ${NODE_IMAGE} AS deps
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-  ca-certificates curl gosu \
-  && rm -rf /var/lib/apt/lists/*
+WORKDIR /runtime
+COPY apps/ignis-server/runtime/package.json apps/ignis-server/runtime/package-lock.json ./
+RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+
+# ---- runtime ----
+FROM ${NODE_IMAGE}
+
+ARG OBSIDIAN_VERSION=1.15.1
+ARG OBSIDIAN_SHA256=3f6808c14204063349d5a7a59b9f2f637958063fa85eeebe767e13e06d314c0f
+LABEL com.thiefling.ignis.obsidian-version="${OBSIDIAN_VERSION}" \
+  com.thiefling.ignis.obsidian-sha256="${OBSIDIAN_SHA256}"
+
+# Patch base OS packages with published fixes (busybox CVE-2026-124747 in 1.38.0-r9, fixed in -r12),
+# then drop what the server does not need: wget (the HEALTHCHECK uses node) and the package managers.
+# The server needs node only.
+RUN apk upgrade --no-cache busybox busybox-binsh ssl_client \
+  && rm -f /usr/bin/wget \
+  && rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack \
+  /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack \
+  /usr/local/bin/yarn /usr/local/bin/yarnpkg /opt/yarn-* \
+  && mkdir -p /vaults /app/data \
+  && chown node:node /vaults /app/data
 
 WORKDIR /app
 
-# Workspace package.jsons + lockfile so npm ci sets up the @ignis/* symlinks.
-COPY package.json package-lock.json ./
-COPY packages/services/package.json ./packages/services/
-COPY packages/shim/package.json ./packages/shim/
-COPY packages/ui/package.json ./packages/ui/
-COPY packages/bridge/package.json ./packages/bridge/
-COPY packages/server-core/package.json ./packages/server-core/
-COPY apps/ignis-server/package.json ./apps/ignis-server/
+COPY --from=deps /runtime/node_modules ./node_modules
+COPY packages/server-core/package.json ./node_modules/@ignis/server-core/package.json
+COPY packages/server-core/src/ ./node_modules/@ignis/server-core/src/
 
-RUN npm ci --omit=dev --ignore-scripts
-
-# Runtime sources: the server, entrypoint script, repo-rooted images, and the server-core JS that gets required from the server at runtime.
 COPY apps/ignis-server/server/ ./apps/ignis-server/server/
-COPY apps/ignis-server/scripts/ ./apps/ignis-server/scripts/
+COPY apps/ignis-server/scripts/healthcheck.js ./apps/ignis-server/scripts/healthcheck.js
 COPY images/ ./images/
-COPY packages/server-core/src/ ./packages/server-core/src/
 
-# Built artifacts from the build stage.
 COPY --from=build /app/packages/shim/dist/shim-loader.js ./packages/shim/dist/shim-loader.js
 COPY --from=build /app/packages/ui/dist/ignis-ui.js ./packages/ui/dist/ignis-ui.js
 COPY --from=build /app/apps/ignis-server/server/build-info.json ./apps/ignis-server/server/build-info.json
 COPY --from=build /app/apps/ignis-server/server/plugins/headless-sync/obsidian/dist/ ./apps/ignis-server/server/plugins/headless-sync/obsidian/dist/
+COPY --from=build /out/obsidian-app/ ./obsidian-app/
 
-RUN chmod +x /app/apps/ignis-server/scripts/entrypoint.sh
+RUN find /app/apps /app/node_modules/@ignis -name '*.test.*' -delete
 
-ENV PORT=8080
-ENV VAULT_ROOT=/vaults
-ENV IGNIS_OBSIDIAN_PIN=1.15.1
-ENV OBSIDIAN_ASSETS_PATH=/app/obsidian-app
-ENV PUID=1000
-ENV PGID=1000
+ENV NODE_ENV=production \
+  PORT=8080 \
+  VAULT_ROOT=/vaults \
+  DATA_ROOT=/app/data \
+  OBSIDIAN_ASSETS_PATH=/app/obsidian-app
+
+USER node
 
 EXPOSE 8080
 
-VOLUME /vaults
-VOLUME /app/obsidian-app
+VOLUME ["/vaults", "/app/data"]
 
-ENTRYPOINT ["/app/apps/ignis-server/scripts/entrypoint.sh"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+  CMD ["node", "/app/apps/ignis-server/scripts/healthcheck.js"]
+
+ENTRYPOINT ["node", "/app/apps/ignis-server/server/index.js"]

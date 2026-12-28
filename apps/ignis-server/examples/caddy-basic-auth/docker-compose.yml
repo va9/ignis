@@ -25,7 +25,14 @@ services:
     volumes:
       - ./vaults:/vaults
       - ./data:/app/data
-      - obsidian-app:/app/obsidian-app
+    user: "1000:1000"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
     networks:
       - ignis
     restart: unless-stopped
@@ -36,4 +43,3 @@ networks:
 volumes:
   caddy_data:
   caddy_config:
-  obsidian-app:

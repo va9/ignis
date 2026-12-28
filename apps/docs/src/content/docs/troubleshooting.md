@@ -21,7 +21,7 @@ To verify that the problem is caused by an insecure context, check the browser c
 
 ### Files won't save
 
-Check your container logs for permission errors. Write problems are commonly the result of a mismatch between the container's `PUID`/`PGID` and the owner of the mounted host folders. Set `PUID` and `PGID` to the host user's IDs so Ignis writes as that user. See [File ownership](/docs/server/deploy/#file-ownership) for details.
+Check your container logs for permission errors. Write problems are commonly the result of a mismatch between the container's `user:` UID:GID and the owner of the mounted host folders. Set `user:` to the host user's IDs so Ignis writes as that user. See [File ownership](/docs/server/deploy/#file-ownership) for details.
 
 ### A plugin isn't working
 
@@ -49,8 +49,8 @@ If your vault is on a mounted network share, Ignis's file watcher cannot detect 
 
 ### A vault doesn't appear in the vault list
 
-Check the container logs for a `[config] Skipping unreadable vault entry` line, which names the folder and why it was skipped. `EACCES` means the folder is not readable by the `PUID`/`PGID` user; see [File ownership](/docs/server/deploy/#file-ownership). `ENOENT` on a symlinked folder means the link target is not mounted inside the container; see [Vaults on other mounts](/docs/server/deploy/#vaults-on-other-mounts).
+Check the container logs for a `[config] Skipping unreadable vault entry` line, which names the folder and why it was skipped. `EACCES` means the folder is not readable by the container `user:`; see [File ownership](/docs/server/deploy/#file-ownership). `ENOENT` on a symlinked folder means the link target is not mounted inside the container; see [Vaults on other mounts](/docs/server/deploy/#vaults-on-other-mounts).
 
 ### Obsidian won't fetch on first run
 
-If you are on a restricted network, the container may not be able to pull the app package from Obsidian's release channel. This can be solved by downloading the Obsidian package yourself and pointing `OBSIDIAN_PACKAGE` at it to skip the download. The steps are in [Offline install](/docs/server/deploy/#offline-install).
+The image contains Obsidian, so the container itself needs no network access to start. The image build needs access to Obsidian's GitHub release; see [Offline install](/docs/server/deploy/#offline-install).
